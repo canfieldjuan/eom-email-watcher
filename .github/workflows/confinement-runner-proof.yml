@@ -1,4 +1,4 @@
-name: Hosted confinement proof
+name: Trace the SQLite confinement repair
 
 on:
   push:
@@ -13,21 +13,31 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: 2ffd3b66e5e523f7835dcde45d476e3f3474c142
       - uses: astral-sh/setup-uv@v8.3.2
         with:
           python-version: "3.13.18"
           enable-cache: true
       - run: uv sync --locked --all-groups
-      - name: Run the existing write-boundary test
-        run: uv run pytest tests/test_scheduled_confinement.py::test_boundary_refuses_outside_and_allows_inside
-      - name: Compare SQLite spill controls
-        if: always()
+      - name: Verify the explicit outside destination under Landlock
         shell: bash
         run: |
-          uv run python .github/confinement-runner-proof.py | tee "${RUNNER_TEMP}/confinement-runner.jsonl"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: confinement-runner
-          path: ${{ runner.temp }}/confinement-runner.jsonl
-          if-no-files-found: error
+          git log -1 --format='%H %T %s'
+          uv run --no-sync python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
+          test_file=tests/test_scheduled_confinement.py
+          test_name=test_sqlite_spill_respects_scheduled_boundary
+          run_case() {
+            local case_id="$1"
+            local expected_open_result="$2"
+            local trace="$RUNNER_TEMP/$case_id.trace"
+            strace -f -s 2048 -e trace=openat,open,creat -o "$trace" \
+              uv run --no-sync pytest "$test_file::$test_name[$case_id]" -vv \
+              --basetemp "$RUNNER_TEMP/spill-$case_id"
+            awk -v expected="$expected_open_result" '
+              /\/sqlite-temp/ && /O_CREAT|O_TMPFILE/ && $0 ~ expected { print; found = 1 }
+              END { exit !found }
+            ' "$trace"
+          }
+          run_case confined-outside ' = -1 EACCES'
+          run_case unconfined-outside ' = [0-9]+$'
