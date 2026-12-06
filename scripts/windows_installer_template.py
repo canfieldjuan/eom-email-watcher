@@ -50,6 +50,10 @@ def catalog_macro(template: str) -> str:
             oname = re.search(r'"/oname=([^"]+)"', line)
             if oname:
                 value = oname[1]
+            elif '"${MAINBINARYSRCPATH}"' in line:
+                # Tauri uninstall uses this same name. The catalog macro is
+                # expanded in both install and uninstall, without a function call.
+                value = "${MAINBINARYNAME}.exe"
             else:
                 source = re.search(r'"([^"]+)"$', line)
                 if source is None:

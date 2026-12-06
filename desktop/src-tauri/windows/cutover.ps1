@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Name','Pre','Post','Restore')][string]$Phase,
+    [Parameter(Mandatory=$true)][ValidateSet('Name','Pre','Post','Restore','Uninstall')][string]$Phase,
     [Parameter(Mandatory=$true)][string]$InstallRoot,
     [int]$InstallerPid = 0,
     [long]$InstallerStarted = 0,
@@ -59,6 +59,8 @@ $restoreScript = Join-Path $root 'windows-cutover-restore-v1.ps1'
 $restoreReady = Join-Path $root 'windows-cutover-restore-ready-v1'
 $installedCatalog = Join-Path $root 'windows-package-files-v1.txt'
 $rollback = Join-Path $root 'windows-cutover-rollback-v1.json'
+$runtimeRoot = Join-Path $root 'eom-mail-engine-runtime'
+$runtimePrefix = $runtimeRoot + '\'
 function File-Sha256([string]$path, [byte[]]$content = $null) {
     $hash = [Security.Cryptography.SHA256]::Create()
     $stream = $null
@@ -88,7 +90,7 @@ function Resolve-ExecutablePath([string]$path, [string]$context = 'path') {
 function Is-InstalledPath([string]$path) {
     return $path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
 }
-function Read-PackagePrograms([string]$catalog, [bool]$identityOnly = $false, [byte[]]$content = $null) {
+function Read-PackagePaths([string]$catalog, [bool]$identityOnly = $false, [byte[]]$content = $null) {
     if ($null -eq $content -and (!(Test-Path -LiteralPath $catalog -PathType Leaf) -or
         ((Get-Item -LiteralPath $catalog -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))) {
         throw 'Package program catalog is missing or unsafe'
@@ -104,7 +106,42 @@ function Read-PackagePrograms([string]$catalog, [bool]$identityOnly = $false, [b
         if ([IO.Path]::IsPathRooted($entry)) { throw 'Package path must be relative' }
         $full = [IO.Path]::GetFullPath((Join-Path $root $entry))
         if (!(Is-InstalledPath $full)) { throw 'Package path escapes installation' }
-        if ([IO.Path]::GetExtension($full) -ieq '.exe') { $full }
+        $full
+    }
+}
+function Read-PackagePrograms([string]$catalog, [bool]$identityOnly = $false, [byte[]]$content = $null) {
+    foreach ($path in @(Read-PackagePaths $catalog $identityOnly $content)) {
+        if ([IO.Path]::GetExtension($path) -ieq '.exe') { $path }
+    }
+}
+function Read-RuntimePaths([string]$catalog, [byte[]]$content = $null) {
+    foreach ($path in @(Read-PackagePaths $catalog $false $content)) {
+        if ($path.StartsWith($runtimePrefix, [StringComparison]::OrdinalIgnoreCase)) { $path }
+    }
+}
+function Existing-InstallItem([string]$path) {
+    try { return Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return $null }
+}
+function Assert-SafeRuntimePaths([string[]]$paths) {
+    $slots = [Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::OrdinalIgnoreCase)
+    $slots[$runtimeRoot] = $true
+    foreach ($path in $paths) {
+        if ($slots.ContainsKey($path) -and $slots[$path]) { throw 'Runtime file collides with directory' }
+        $slots[$path] = $false
+        for ($parent = [IO.Path]::GetDirectoryName($path);
+            $parent.StartsWith($runtimePrefix, [StringComparison]::OrdinalIgnoreCase);
+            $parent = [IO.Path]::GetDirectoryName($parent)) {
+            if ($slots.ContainsKey($parent) -and !$slots[$parent]) { throw 'Runtime directory collides with file' }
+            $slots[$parent] = $true
+        }
+    }
+    foreach ($path in $slots.Keys | Sort-Object Length) {
+        $item = Existing-InstallItem $path
+        if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            [bool]$item.PSIsContainer -ne $slots[$path])) {
+            throw 'Installer runtime path is a reparse point or has the wrong type'
+        }
     }
 }
 function Prior-Catalog {
@@ -118,12 +155,43 @@ function Prior-Catalog {
     }
     if ((Test-Path -LiteralPath $installedCatalog) -and (Test-Path -LiteralPath $receipt)) {
         $previous = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+        $bytes = [IO.File]::ReadAllBytes($installedCatalog)
         if ($previous.program_catalog_sha256 -and
-            (File-Sha256 $installedCatalog) -ieq $previous.program_catalog_sha256) {
-            return ,([IO.File]::ReadAllBytes($installedCatalog))
+            (File-Sha256 '' $bytes) -ieq $previous.program_catalog_sha256) {
+            return ,$bytes
         }
     }
     return $null
+}
+function Prior-RuntimePaths {
+    $prior = Prior-Catalog
+    if ($null -ne $prior) { Read-RuntimePaths '' $prior }
+}
+function Remove-StaleRuntimeFiles {
+    $current = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in @(Read-RuntimePaths $ProgramCatalog)) { $current.Add($path) | Out-Null }
+    $stale = @(Prior-RuntimePaths | Where-Object { !$current.Contains($_) })
+    Assert-SafeRuntimePaths (@($current) + $stale)
+    $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $stale) {
+        if ($null -ne (Existing-InstallItem $path)) { Remove-Item -LiteralPath $path -Force }
+        for ($parent = [IO.Path]::GetDirectoryName($path);
+            $parent.StartsWith($runtimePrefix, [StringComparison]::OrdinalIgnoreCase);
+            $parent = [IO.Path]::GetDirectoryName($parent)) {
+            $directories.Add($parent) | Out-Null
+        }
+    }
+    foreach ($path in $directories | Sort-Object Length -Descending) {
+        if ((Test-Path -LiteralPath $path -PathType Container) -and
+            !(Get-ChildItem -LiteralPath $path -Force | Select-Object -First 1)) {
+            [IO.Directory]::Delete($path)
+        }
+    }
+}
+if ($Phase -eq 'Uninstall') {
+    $stage = 'runtime-uninstall'
+    Assert-SafeRuntimePaths @(Read-RuntimePaths $ProgramCatalog)
+    exit 0
 }
 function Save-PriorCatalog {
     $bytes = Prior-Catalog
@@ -386,6 +454,7 @@ if ($Phase -eq 'Pre') {
         }
     }
     $ownedPrograms = Load-OwnedPrograms
+    Assert-SafeRuntimePaths (@(Read-RuntimePaths $ProgramCatalog) + @(Prior-RuntimePaths))
     Restore-Tasks
     Save-PriorCatalog
     if (Test-Path -LiteralPath $receipt) { Remove-Item -LiteralPath $receipt }
@@ -477,6 +546,8 @@ $ownedPrograms = Load-OwnedPrograms
 if (@(Installed-Processes).Count) { throw 'Publication cannot qualify while an installation owner is running' }
 $engine = Join-Path $root 'eom-mail-engine.exe'
 if (!(Test-Path -LiteralPath $engine -PathType Leaf)) { throw 'The installed engine is missing' }
+$operation = 'runtime-reconciliation'
+Remove-StaleRuntimeFiles
 Copy-Item -LiteralPath $ProgramCatalog -Destination $installedCatalog -Force
 $operation = 'receipt-hash'
 $record = [ordered]@{version=1;protocol='source-stripe-v1';engine_sha256=(File-Sha256 $engine);program_catalog_sha256=(File-Sha256 $installedCatalog)}

@@ -56,18 +56,15 @@ def main():
     release_sources = json.loads((output / "release-sources.json").read_text())
     if release_sources != source_receipt():
         raise RuntimeError("Qualification source differs from recorded release source")
-    for source, name in (
-        (args.engine, "release-engine.exe"),
-        (args.installer, "release-installer.exe"),
-    ):
-        shutil.copy2(source, output / name)
+    builder.publish_windows_sidecar(args.engine, output / "release-engine.exe")
+    shutil.copy2(args.installer, output / "release-installer.exe")
     keyring, _ = fixture_authority(output)
     built = build_test_sidecar(keyring)
     if built.resolve() == args.engine.resolve():
         raise RuntimeError("Qualification build reused the production output")
     # Tauri consumes this staging path; the independent build output above and
     # the preserved production sidecar remain separate and unchanged.
-    shutil.copy2(built, args.engine)
+    builder.publish_windows_sidecar(built, args.engine)
     write_private(
         output / "qualification-config.json",
         json.dumps(

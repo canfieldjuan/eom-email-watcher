@@ -7,6 +7,9 @@
     "icon": [
       "icons/icon.ico"
     ],
+    "resources": {
+      "binaries/eom-mail-engine-runtime/": "eom-mail-engine-runtime/"
+    },
     "windows": {
       "nsis": {
         "installerHooks": "windows/hooks.nsh",

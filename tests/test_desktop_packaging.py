@@ -87,6 +87,9 @@ def test_desktop_build_owner_leaves_other_targets_unchanged(
 
 
 def _build_data(arguments: list[str]) -> list[tuple[Path, str]]:
+    if "--" in arguments:
+        inputs = json.loads(Path(arguments[arguments.index("--") + 1]).read_text(encoding="utf-8"))
+        return [(Path(source), destination) for source, destination in inputs["data"]]
     return [
         (Path(source), destination)
         for index, argument in enumerate(arguments)
@@ -168,8 +171,9 @@ def test_smoke_cli_checks_archive_before_running_engine(tmp_path, monkeypatch):
         "smoke", str(binary), "--expected-entitlement-state", "missing",
     ])
 
-    def reject(path):
+    def reject(path, *, require_windows_runtime):
         assert path == binary.resolve()
+        assert not require_windows_runtime
         calls.append("archive")
         raise smoke_packaged_engine.PackagedEngineSmokeError("missing policy")
 
@@ -1093,6 +1097,8 @@ def test_qualification_preserves_release_and_refuses_output_reuse(tmp_path, monk
     import build_windows_cutover_qualification as qualification
     import connect_automate.connect_windows as windows
 
+    from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY
+
     output = tmp_path / "qualification"
     output.mkdir()
     receipt = {"source_head": "public fixture"}
@@ -1100,14 +1106,20 @@ def test_qualification_preserves_release_and_refuses_output_reuse(tmp_path, monk
     engine, installer = tmp_path / "engine.exe", tmp_path / "installer.exe"
     engine.write_bytes(b"release engine")
     installer.write_bytes(b"release installer")
-    independent = tmp_path / "independent.exe"
+    independent = tmp_path / "other" / "independent.exe"
+    independent.parent.mkdir()
     independent.write_bytes(b"qualification engine")
+    for binary, content in ((engine, b"release runtime"), (independent, b"fixture runtime")):
+        directory = binary.with_name(RUNTIME_DIRECTORY)
+        directory.mkdir()
+        (directory / "runtime.dll").write_bytes(content)
     keyring = tmp_path / "keyring"
     keyring.write_bytes(b"public fixture")
     monkeypatch.setattr(qualification, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(windows, "_protect_windows_directory", lambda _: None)
     monkeypatch.setattr(qualification, "source_receipt", lambda: receipt)
     monkeypatch.setattr(qualification, "fixture_authority", lambda _: (keyring, None))
+    monkeypatch.setattr(qualification.builder, "verify_packaged_runtime", lambda _: None)
     monkeypatch.setattr(
         qualification, "build_test_sidecar", lambda _: engine if reuse else independent,
     )
@@ -1121,6 +1133,9 @@ def test_qualification_preserves_release_and_refuses_output_reuse(tmp_path, monk
     else:
         qualification.main()
         assert engine.read_bytes() == independent.read_bytes() == b"qualification engine"
+        assert (engine.with_name(RUNTIME_DIRECTORY) / "runtime.dll").read_bytes() == (
+            b"fixture runtime"
+        )
         assert json.loads((output / "qualification-config.json").read_text()) == {
             "build": {"beforeBuildCommand": ""},
         }
@@ -1128,6 +1143,7 @@ def test_qualification_preserves_release_and_refuses_output_reuse(tmp_path, monk
         assert inventory["release_engine_sha256"] != inventory["qualification_engine_sha256"]
     assert (output / "release-engine.exe").read_bytes() == b"release engine"
     assert (output / "release-installer.exe").read_bytes() == b"release installer"
+    assert (output / RUNTIME_DIRECTORY / "runtime.dll").read_bytes() == b"release runtime"
 
 
 def test_qualification_reuses_release_packaging_owner(tmp_path, monkeypatch):
@@ -1349,15 +1365,17 @@ def test_entitlement_keyring_target_accepts_supported_platforms(target_triple: s
     build_desktop_sidecar.validate_entitlement_keyring_target(target_triple)
 
 
-def test_windows_build_stages_connect_keyring_with_platform_separator(
+def test_windows_build_stages_validated_connect_keyring_in_the_onedir_spec(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY
+
     source = tmp_path / "keyring.json"
     _write_entitlement_keyring(source)
     build_directory = tmp_path / "build"
     output_directory = tmp_path / "output"
     calls: list[list[str]] = []
-    staged_keyring: list[bytes] = []
+    staged_keyring: list[tuple[Path, bytes]] = []
     validated_keyring = source.read_bytes()
 
     monkeypatch.setattr(build_desktop_sidecar, "BUILD_DIRECTORY", build_directory)
@@ -1367,7 +1385,7 @@ def test_windows_build_stages_connect_keyring_with_platform_separator(
         "determine_target_triple",
         lambda: "x86_64-pc-windows-msvc",
     )
-    monkeypatch.setattr(build_desktop_sidecar.os, "pathsep", ";")
+    monkeypatch.setattr(build_desktop_sidecar, "verify_packaged_runtime", lambda _: None)
     monkeypatch.delenv("EOM_EMAIL_WATCHER_GOOGLE_OAUTH_CLIENT_FILE", raising=False)
     monkeypatch.delenv("EOM_EMAIL_WATCHER_MICROSOFT_OAUTH_CLIENT_FILE", raising=False)
     monkeypatch.setenv("LOCAL_CONNECT_ENTITLEMENT_KEYRING_FILE", str(source))
@@ -1388,12 +1406,16 @@ def test_windows_build_stages_connect_keyring_with_platform_separator(
     def run(arguments: list[str], **kwargs):
         calls.append(arguments)
         if "PyInstaller" in arguments:
+            assert Path(arguments[arguments.index("--") - 1]).name == "windows_engine.spec"
             credentials = _credential_data(arguments)
             assert len(credentials) == 1
             staged_source, destination = credentials[0]
             assert destination == "connect_automate_data"
-            staged_keyring.append(staged_source.read_bytes())
-            built = build_directory / "dist" / f"{build_desktop_sidecar.ENGINE_NAME}.exe"
+            staged_keyring.append((staged_source, staged_source.read_bytes()))
+            built = build_directory / "dist" / "eom-mail-engine" / "eom-mail-engine.exe"
+            runtime = built.with_name(RUNTIME_DIRECTORY)
+            runtime.mkdir(parents=True)
+            (runtime / "python313.dll").write_bytes(b"python fixture")
             built.write_bytes(b"engine")
         return build_desktop_sidecar.subprocess.CompletedProcess(arguments, 0)
 
@@ -1402,18 +1424,13 @@ def test_windows_build_stages_connect_keyring_with_platform_separator(
     output = build_desktop_sidecar.build_sidecar()
 
     assert output.read_bytes() == b"engine"
-    credentials = [
-        (source, destination)
-        for source, destination in _build_data(calls[0])
-        if destination != "eom_email_watcher_data/systemd"
-    ]
-    assert len(credentials) == 1
-    staged_source, destination = credentials[0]
-    assert Path(staged_source).name == "connect-entitlement-keyring.json"
-    assert destination == "connect_automate_data"
-    assert staged_keyring == [validated_keyring]
+    assert (output.with_name(RUNTIME_DIRECTORY) / "python313.dll").is_file()
+    (staged_source, staged_bytes), = staged_keyring
+    assert staged_source.name == "connect-entitlement-keyring.json"
+    assert staged_bytes == validated_keyring
     assert source.read_bytes() == b"substituted after validation"
-    assert not Path(staged_source).exists()
+    assert not staged_source.exists()
+    assert "--require-windows-runtime" in calls[1]
     assert calls[1][-2:] == ["--expected-entitlement-state", "missing"]
 
 

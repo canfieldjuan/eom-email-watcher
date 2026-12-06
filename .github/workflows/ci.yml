@@ -80,7 +80,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
         with:
           workspaces: desktop/src-tauri -> target
-      - run: uv run pytest tests/test_desktop_packaging.py
+      - run: uv run pytest tests/test_desktop_packaging.py tests/test_windows_engine_payload.py
       - run: pnpm --dir desktop install --frozen-lockfile
       - name: Build Windows NSIS installer
         shell: pwsh
@@ -210,10 +210,10 @@ jobs:
         run: >-
           cargo test --release --lib --manifest-path desktop/src-tauri/Cargo.toml
           -- --test-threads=1
-      - name: Re-run packaged engine acceptance smoke
+      - name: Smoke-test the preserved Windows engine and adjacent runtime
         shell: pwsh
         run: |
-          uv run --project . python scripts/smoke_packaged_engine.py "$env:RUNNER_TEMP/ew-source-cutover/full/release-engine.exe" --expected-entitlement-state missing
+          uv run --project . python scripts/smoke_packaged_engine.py "$env:RUNNER_TEMP/ew-source-cutover/full/release-engine.exe" --require-windows-runtime --expected-entitlement-state missing
       - uses: actions/upload-artifact@v7
         with:
           name: email-watcher-windows-nsis

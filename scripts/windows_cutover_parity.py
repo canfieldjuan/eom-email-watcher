@@ -9,9 +9,11 @@ import json
 import subprocess
 import zipfile
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from windows_cutover_fixture import write_private
+
+from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY, verify_packaged_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 KEYRING = "connect_automate_data/connect-entitlement-keyring.json"
@@ -20,6 +22,9 @@ SOURCES = (
     "desktop/src-tauri/windows/cutover.ps1",
     "scripts/build_desktop_sidecar.py",
     "packaging/engine_entry.py",
+    "packaging/windows_engine.spec",
+    "src/eom_email_watcher/windows_engine_payload.py",
+    "src/eom_email_watcher/windows_cutover.py",
     "scripts/windows_installer_template.py",
     "desktop/src-tauri/tauri.windows.conf.json",
 )
@@ -87,7 +92,16 @@ def base_library_manifest(content: bytes) -> dict:
         raise ValueError("Invalid base_library.zip") from error
 
 
-def sidecar_manifest(binary: Path) -> dict:
+def _file_manifest(content: bytes, name: str, kind: str) -> dict:
+    record = {"type": kind, "size": len(content)}
+    if name == "base_library.zip":
+        record["zip"] = base_library_manifest(content)
+    else:
+        record["sha256"] = hashlib.sha256(content).hexdigest()
+    return record
+
+
+def sidecar_manifest(binary: Path, *, require_windows_runtime: bool = False) -> dict:
     from PyInstaller.archive.readers import CArchiveReader
 
     archive = CArchiveReader(str(binary))
@@ -97,19 +111,25 @@ def sidecar_manifest(binary: Path) -> dict:
         if name in manifest:
             raise ValueError(f"Duplicate payload name: {name}")
         content = archive.extract(raw_name)
-        manifest[name] = {
-            "type": entry[-1],
-            "size": len(content),
-        }
-        if name == "base_library.zip":
-            manifest[name]["zip"] = base_library_manifest(content)
-        else:
-            manifest[name]["sha256"] = hashlib.sha256(content).hexdigest()
+        manifest[name] = _file_manifest(content, name, entry[-1])
     for index, option in enumerate(archive.options):
         name = f"OPTION/{index}"
         if name in manifest:
             raise ValueError("Option collides with a payload name")
         manifest[name] = {"type": "o", "value": option}
+    has_windows_runtime = f"pyi-contents-directory {RUNTIME_DIRECTORY}" in archive.options
+    if require_windows_runtime and not has_windows_runtime:
+        raise ValueError("Expected a Windows one-folder engine")
+    if has_windows_runtime:
+        inventory = verify_packaged_runtime(binary)
+        runtime = binary.with_name(RUNTIME_DIRECTORY)
+        for entry in inventory.files:
+            if entry.path in manifest:
+                raise ValueError(f"Runtime path collides with an archive member: {entry.path}")
+            content = (runtime / entry.path).read_bytes()
+            if hashlib.sha256(content).hexdigest() != entry.sha256:
+                raise ValueError(f"Runtime file changed after inventory verification: {entry.path}")
+            manifest[entry.path] = _file_manifest(content, entry.path, "file")
     return manifest
 
 
@@ -147,8 +167,8 @@ def verify(output: Path, installer: Path, engine: Path) -> dict:
         output / "release-engine.exe",
     )
     engines = {
-        "release": sidecar_manifest(release_engine),
-        "qualification": sidecar_manifest(engine),
+        "release": sidecar_manifest(release_engine, require_windows_runtime=True),
+        "qualification": sidecar_manifest(engine, require_windows_runtime=True),
     }
     engine_changes = compare_manifests(engines["release"], engines["qualification"], {KEYRING})
     installers = {
@@ -159,13 +179,22 @@ def verify(output: Path, installer: Path, engine: Path) -> dict:
     if len(sidecars) != 1:
         raise ValueError("Expected exactly one installer sidecar")
     sidecar = sidecars[0]
-    installer_changes = compare_manifests(
-        installers["release"], installers["qualification"], {sidecar}
-    )
     if installers["release"][sidecar]["sha256"] != digest(release_engine) or installers[
         "qualification"
     ][sidecar]["sha256"] != digest(engine):
         raise ValueError("Extracted installer does not contain the compared engine")
+    runtime_relative = PurePosixPath(sidecar).with_name(RUNTIME_DIRECTORY)
+    installer_non_runtime = {}
+    for arm, manifest in installers.items():
+        verify_packaged_runtime(output / f"{arm}-payload" / sidecar)
+        installer_non_runtime[arm] = {
+            name: item for name, item in manifest.items()
+            if not PurePosixPath(name).is_relative_to(runtime_relative)
+        }
+    installer_changes = compare_manifests(
+        installer_non_runtime["release"], installer_non_runtime["qualification"], {sidecar}
+    )
+    installer_changes += [(runtime_relative / name).as_posix() for name in engine_changes]
     desktops = [
         name for name in installers["release"] if Path(name).name == "eom-email-watcher-desktop.exe"
     ]

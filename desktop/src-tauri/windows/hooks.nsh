@@ -28,8 +28,10 @@ Var EW_SOURCE_CUTOVER_LOG
   StrCpy $EW_SOURCE_CUTOVER_PS "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
     StrCpy $EW_SOURCE_CUTOVER_PS "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  !if "${PHASE}" == "Pre"
+  !if "${PHASE}" != "Post"
     !insertmacro EW_PREPARE_PACKAGE_CATALOG
+  !endif
+  !if "${PHASE}" == "Pre"
     ; One name owner in cutover.ps1, shared with the restoration worker.
     nsExec::ExecToStack /TIMEOUT=10000 '"$EW_SOURCE_CUTOVER_PS" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\ew-source-cutover.ps1" -Phase Name -InstallRoot "$INSTDIR"'
     Pop $0
@@ -75,4 +77,7 @@ Var EW_SOURCE_CUTOVER_LOG
 !macroend
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro EW_SOURCE_CUTOVER Post
+!macroend
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro EW_SOURCE_CUTOVER Uninstall
 !macroend

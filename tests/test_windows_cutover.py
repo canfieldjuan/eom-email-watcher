@@ -702,12 +702,65 @@ def test_installer_catalog_follows_file_entries_including_new_programs():
 SectionEnd
 """
     macro = catalog_macro(template)
-    assert "${MAINBINARYSRCPATH}" in macro
+    assert 'EW-APP-IMAGE|${MAINBINARYNAME}.exe' in macro
     assert "{{#each resources}}" in macro and "{{this.[1]}}" in macro
     assert "{{#each binaries}}" in macro and "{{this}}" in macro
     assert "additional-shipped-helper.exe" in macro
     assert "uninstall.exe" in macro
     assert "eom-mail-engine.exe" not in macro
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native receipt-bound installer runtime cleanup")
+def test_native_postinstall_reconciles_only_prior_catalog_runtime_files(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY
+
+    root = tmp_path / "installed"
+    runtime = root / RUNTIME_DIRECTORY
+    (runtime / "old").mkdir(parents=True)
+    engine = root / "eom-mail-engine.exe"
+    engine.write_bytes(b"synthetic engine")
+    current_file = runtime / "current.dll"
+    current_file.write_bytes(b"current runtime")
+    retired = runtime / "old" / "retired.dll"
+    retired.write_bytes(b"retained installer-owned file")
+    unrelated = runtime / "unrelated.txt"
+    unrelated.write_bytes(b"outside the installer catalog")
+
+    def catalog(path, files):
+        path.write_text(
+            "\n".join(["EW-PACKAGE-FILES-V1", engine.name, *files]),
+            encoding="utf-16",
+        )
+
+    installed = root / "windows-package-files-v1.txt"
+    catalog(installed, [str(retired.relative_to(root)), str(current_file.relative_to(root))])
+    receipt = root / windows_cutover.RECEIPT_NAME
+    receipt.write_text(json.dumps({
+        "version": 1,
+        "protocol": SOURCE_LOCK_PROTOCOL,
+        "engine_sha256": hashlib.sha256(engine.read_bytes()).hexdigest(),
+        "program_catalog_sha256": hashlib.sha256(installed.read_bytes()).hexdigest(),
+    }), encoding="utf-8")
+    current = tmp_path / "incoming.txt"
+    catalog(current, [str(current_file.relative_to(root))])
+    script = Path(__file__).resolve().parents[1] / "desktop/src-tauri/windows/cutover.ps1"
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+         "-Phase", "Post", "-InstallRoot", str(root), "-ProgramCatalog", str(current)],
+        env=powershell_environment(dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path))),
+        capture_output=True, text=True, timeout=40,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not retired.parent.exists()
+    assert current_file.read_bytes() == b"current runtime"
+    assert unrelated.read_bytes() == b"outside the installer catalog"
+    assert installed.read_bytes() == current.read_bytes()
+    assert json.loads(receipt.read_text(encoding="utf-8-sig"))["program_catalog_sha256"] == (
+        hashlib.sha256(current.read_bytes()).hexdigest()
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows path/catalog/task boundaries")
@@ -926,6 +979,8 @@ def test_sidecar_parity_reads_real_archives_and_rejects_changed_module(tmp_path)
         return sidecar_manifest(path)
 
     release = archive("release", b"release authority", b"public module")
+    with pytest.raises(ValueError, match="Expected a Windows one-folder engine"):
+        sidecar_manifest(tmp_path / "release.pkg", require_windows_runtime=True)
     test = archive("qualification", b"test authority", b"public module")
     assert compare_manifests(release, test, {KEYRING}) == [KEYRING]
     changed = archive("changed", b"test authority", b"changed module")
@@ -1298,6 +1353,7 @@ def test_receipt_binds_exact_engine_and_protocol(tmp_path, monkeypatch, change):
     }
     record.update(change)
     monkeypatch.setattr(windows_cutover, "_read_receipt", lambda _: json.dumps(record).encode())
+    monkeypatch.setattr(windows_cutover, "_verify_running_payload", lambda *_: None)
     if change:
         with pytest.raises(SourceProtocolUnavailable, match="installer update"):
             windows_cutover.verify_installation()
@@ -1389,6 +1445,7 @@ def test_native_receipt_missing_oversized_malformed_and_valid(tmp_path, monkeypa
     binary = tmp_path / "engine.exe"
     binary.write_bytes(b"public-engine-fixture")
     monkeypatch.setattr(sys, "executable", str(binary))
+    monkeypatch.setattr(windows_cutover, "_verify_running_payload", lambda *_: None)
     receipt = tmp_path / windows_cutover.RECEIPT_NAME
     for value in (None, b"x" * 4097, b'{"version":'):
         if value is not None:

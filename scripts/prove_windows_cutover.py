@@ -34,8 +34,66 @@ from windows_cutover_process_fixture import (
 from windows_qualification_environment import powershell_environment, profile_environment_report
 from windows_s4u_task_fixture import request_s4u_task
 
+from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY, verify_packaged_runtime
+
 PREDECESSOR = "43a850d8b00cddfdad2a767b7b27fc792707b010"
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _source_marker(database: Path) -> str | None:
+    with sqlite3.connect(database) as db:
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_state'"
+        ).fetchone() is None:
+            return None
+        record = db.execute(
+            "SELECT value FROM maintenance_state WHERE key='source_lock_protocol'"
+        ).fetchone()
+        return None if record is None else record[0]
+
+
+def prove_runtime_admission(
+    engine: Path, database: Path, config: Path, folder: Path, environment: dict[str, str],
+) -> dict[str, object]:
+    """Run the real installed Store admission on the legacy database before qualification."""
+    assert _source_marker(database) is None, "Expected an unqualified predecessor database"
+    runtime = engine.with_name(RUNTIME_DIRECTORY)
+    # This bundled timezone is a real installed file that the America/Chicago
+    # fixture does not read during startup, leaving the verifier to reject damage.
+    victim = runtime / "tzdata" / "zoneinfo" / "Antarctica" / "Troll"
+    original = victim.read_bytes()
+    extra = runtime / "ew-cutover-proof-extra.bin"
+
+    def open_store() -> float:
+        start = time.perf_counter()
+        _request(
+            engine, config_path=config, operation="host.operation_lock", payload=None,
+            working_directory=folder, environment=environment,
+        )
+        return time.perf_counter() - start
+
+    refused = {}
+    for change in ("missing", "substituted", "extra"):
+        if change == "missing":
+            victim.unlink()
+        elif change == "substituted":
+            victim.write_bytes(b"substituted timezone fixture")
+        else:
+            with extra.open("xb") as stream:
+                stream.write(b"unexpected runtime fixture")
+        try:
+            refused[change] = open_store()
+            assert _source_marker(database) is None, f"Damaged runtime qualified: {change}"
+        finally:
+            if change == "extra":
+                extra.unlink()
+            else:
+                victim.write_bytes(original)
+
+    verify_packaged_runtime(engine)
+    accepted_seconds = open_store()
+    assert _source_marker(database) == "source-stripe-v1", "Intact runtime did not qualify"
+    return {"refused_with_no_marker": refused, "accepted_store_open_seconds": accepted_seconds}
 
 
 def package_program_paths(payload, hooks):
@@ -564,6 +622,7 @@ def run_case(
             (installation / "windows-source-cutover-v1.json").read_text(encoding="utf-8-sig")
         )
         assert receipt["engine_sha256"] == hashlib.sha256(engine.read_bytes()).hexdigest()
+        verify_packaged_runtime(engine)
         installed_catalog = installation / "windows-package-files-v1.txt"
         assert (
             receipt["program_catalog_sha256"]
@@ -574,6 +633,10 @@ def run_case(
         verify_package_programs(
             payload, catalog_lines, (ROOT / "desktop/src-tauri/windows/hooks.nsh").read_text(),
             folder / "package-programs.json",
+        )
+        runtime_admission = (
+            prove_runtime_admission(engine, database, config, folder, environment)
+            if case == "old-then-new" else None
         )
         view = _request(
             engine,
@@ -622,6 +685,7 @@ def run_case(
             "installed_sha256": receipt["engine_sha256"],
             "installer_refusal_then_retry": case == "old-then-new",
             "task_control": task_control,
+            "runtime_admission": runtime_admission,
         }
     finally:
         operations = []

@@ -31,6 +31,7 @@ from windows_qualification_environment import powershell_environment
 
 from eom_email_watcher.engine_api import ADMISSION_REQUIRED_OPERATIONS
 from eom_email_watcher.source_locks import source_lock_path
+from eom_email_watcher.windows_engine_payload import verify_packaged_runtime
 
 
 class Engine:
@@ -383,6 +384,7 @@ def run(args):
                 (installation / "windows-source-cutover-v1.json").read_text(encoding="utf-8-sig")
             )
             assert receipt["engine_sha256"] == inventory["qualification_engine_sha256"]
+            verify_packaged_runtime(engine)
             new = Engine(engine, config, folder, environment)
             # Hold an actual native legacy lock outside the stopped installation.
             # The frozen receipt-gated engine must exhaust its real drain deadline.

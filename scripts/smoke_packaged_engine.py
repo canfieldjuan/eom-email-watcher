@@ -36,12 +36,15 @@ class PackagedEngineSmokeError(RuntimeError):
     pass
 
 
-def verify_bundled_connect_data(binary: Path) -> None:
-    """Check every SDK resource against the pinned distribution, even unlicensed."""
+def verify_bundled_connect_data(binary: Path, *, require_windows_runtime: bool = False) -> None:
+    """Check pinned SDK resources in the archive and its verified adjacent runtime."""
     from PyInstaller.utils.hooks import collect_data_files
     from windows_cutover_parity import sidecar_manifest
 
-    manifest = sidecar_manifest(binary)
+    try:
+        manifest = sidecar_manifest(binary, require_windows_runtime=require_windows_runtime)
+    except (OSError, ValueError) as exc:
+        raise PackagedEngineSmokeError("Packaged engine payload verification failed") from exc
     resources = collect_data_files("connect_automate")
     if not resources:
         raise PackagedEngineSmokeError("Pinned Connect SDK has no runtime data to verify")
@@ -342,6 +345,10 @@ def main() -> None:
         help="Signed qualification licence for isolated native catalog acceptance.",
     )
     parser.add_argument(
+        "--require-windows-runtime", action="store_true",
+        help="Verify the Windows one-folder layout and receipt-bound adjacent runtime.",
+    )
+    parser.add_argument(
         "--expected-entitlement-state",
         required=True,
         choices=EXPECTED_ENTITLEMENT_STATES,
@@ -356,7 +363,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
-        verify_bundled_connect_data(args.engine_binary.resolve())
+        verify_bundled_connect_data(
+            args.engine_binary.resolve(), require_windows_runtime=args.require_windows_runtime,
+        )
         smoke_packaged_engine(
             args.engine_binary.resolve(),
             args.expected_entitlement_state,
