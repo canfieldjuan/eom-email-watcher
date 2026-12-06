@@ -17,7 +17,7 @@ No existing packaged or installed cross-app proof has been established.
 
 | Owner at those revisions | Reuse and gap |
 | --- | --- |
-| EW `db.py:14129-14157`, `engine_api.py:5118-5164,5426-5441` | Reuse the fire, attempt and queue pump, its scoped rule/version, due-work selection and exact invocation recovery. The inspected production fire starts from analysis completion. Add a body-only synthetic fixture admission at the existing event/rule owner so this proof has no followed-thread or model-analysis prerequisite. Preserve the existing queue identity and dispatch owner. |
+| EW `db.py:14129-14157`, `engine_api.py:5118-5164,5426-5441` | Reuse the fire, attempt and queue pump, its scoped rule/version, due-work selection and exact invocation recovery. The inspected production fire starts from analysis completion. Use a test-only admission fixture to supply a body-only event to the existing event/rule owner. The proof exercises real queue admission and dispatch without requiring followed-thread or model-analysis setup. |
 | EW `engine_api.py:4730-4756,4777-4823`, `db.py:11236` | The generic artifact path opens a stored attachment before fetching content. Add a closed intake source variant at the producer and dispatch owner. A body source does not create a fake attachment row or borrow the attachment content loader. |
 | EW `gmail.py:515-522,1048-1134`, `mime.py:261-302`, `body_state.py:157-176,196-225` | Reuse scoped account/message identity and request handling. Metadata headers collapse repeat occurrences and the followed-body path normalizes output. Add a bounded exact-raw reader in the Gmail gateway and an in-memory DKIM/MIME boundary. Keep followed-body capture and attachment behavior on their current paths. |
 | EW `removal.py:387-433` | Reuse the durable removal target/cutoff owner. Bind intake reconciliation to the existing physical source and original capture cutoff. |
@@ -30,10 +30,12 @@ Lead Intake harness belong to the offline test environment.
 
 ## Required path
 
-1. **Select and reserve.** Admit one explicitly configured synthetic message
+1. **Select and reserve.** In the isolated test process, the synthetic
+   admission fixture supplies a metadata-only event for one synthetic message
    under its verified mailbox identity, exact sender selector and rule
-   revision, using metadata only. Bind the physical source, event, rule and
-   route to the existing prepare/control artifact. Persist the operation
+   revision. The real event/rule owner admits it through the existing queue.
+   Bind the physical source, event, rule and route to the existing
+   prepare/control artifact. Persist the operation
    references in the EW queue before a capture can start. Validate the
    receiver reservation, quota, route, current fence and scope before reading
    raw bytes. A denied/uncertain prepare, revoked selection, changed mailbox
@@ -59,10 +61,11 @@ Lead Intake harness belong to the offline test environment.
    transfer decoding. The verifier must authenticate the expected domain,
    the actual singleton From, the top-level MIME fields that control
    interpretation and the full relevant body. Preserve repeatable
-   headers and their order. Treat Return-Path as an independent pinned
-   selection check. A message-supplied authentication header confers
-   no authority. Missing, wrong, changed or ambiguous evidence is a typed
-   refusal. Resolver timeout, response and work limits must fit the existing
+   headers and their order. Select using the scoped mailbox, exact From and
+   verified signing domain. A per-message bounce address does not affect
+   selection. V1e separately qualifies the actual sender and signature
+   coverage. A message-supplied authentication header confers no authority.
+   Missing, wrong, changed or ambiguous evidence is a typed refusal. Resolver timeout, response and work limits must fit the existing
    dispatch budget and be exercised by the fixture resolver. Public DNS
    belongs to V1e's separately authorized run. [DKIM coverage and canonicalization](https://www.rfc-editor.org/rfc/rfc6376.html#section-3.4)
 4. **Prove coverage of the interpreted bytes.** Use one synthetic root
@@ -113,7 +116,14 @@ Lead Intake harness belong to the offline test environment.
 | Bounded RAW capture and existing V1c budgets | Oversize complete raw responses, including ones with small selected parts, fail this proof's reader budget. DKIM must inspect the raw message and a cap applied only after MIME extraction leaves the larger untrusted response buffered. Use the existing receiver byte budget in this isolated path and prove boundaries. Any later changes for a selected real input need their own evidence. |
 | Prepare before capture and no EW retry body | A receiver failure can leave a capture lost before custody. A durable sender-side copy would persist a body that does not belong in followed-thread storage. A pinned reservation plus authoritative reference recovery protects scope and survives a completed custody commit without rereading mail. |
 | Exact signature, part and route | An otherwise valid signature for an unexpected domain, a partial body or an unsigned interpreting header fails admission. The submitted contact address, copied verdict and receiver readiness cannot establish message authority. Reuse closed typed boundaries and the actual cryptographic verifier and parser. |
-| Offline fixture authority | Actual Gmail account identity, raw format behavior, public DNS, protected machine delegation and installed provider behavior remain unqualified. Fixture trust is scoped to the isolated proof. A shipping or live route cannot be qualified by substituting that trust. |
+| Offline fixture authority | Fixture admission and resolver construction are available only inside the isolated test process. This keeps synthetic mailbox and key assertions outside the shipping authority boundary. Runtime flags alone would leave a path to activate them in a deployed build. Actual account identity, Gmail RAW behavior, public DNS, protected machine delegation and installed provider behavior remain for V1e or shipping qualification. |
+
+Construct synthetic admission, fixture trust and the fixture DKIM resolver
+from test modules excluded from the shipping package and installed artifacts.
+The shipping runtime refuses any attempt to enable these fixtures through
+a rule, setting, profile, CLI argument or environment value. The existing
+admission, selection and queue owners receive the synthetic inputs only
+when loaded by the isolated test process.
 
 Native sign-in, Windows Hello, Gmail access, public DNS, live receiver
 activation and restore unlock remain held. No shipping activation or
@@ -129,6 +139,14 @@ work order and carries no source, dependency, rule, profile or settings changes.
   both apps' proof stores, retry by reference and obtain the same lead.
   Trace no mailbox mutation, attachment fetch, rendering, action dispatch or
   sender body copy in DB, spool, retries, logs, and artifact directories.
+- Start a shipping-configured runtime with each unsupported rule, setting,
+  profile, CLI or environment attempt to enable synthetic admission or the
+  fixture DKIM resolver. Assert neither can be constructed, the built package
+  excludes their modules, and no synthetic event is enqueued or accepted.
+  Neutralize the shipping exclusion or construction gate and require the
+  corresponding refusal test to fail against that mutant and pass on the
+  control. Verify a matching From and valid DKIM still qualify when the
+  bounce address changes.
 - Compare the baseline and final outcomes. Probe wrong account/folder/sender,
   changed rule/route/fence, prepare rejection, deadline boundary during a
   wait, wrong/expired reservation, invalid DKIM, missing/rotated keys,
