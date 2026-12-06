@@ -11,6 +11,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import typing
@@ -428,14 +429,30 @@ def test_a_finishing_run_cleans_up_only_under_the_parent_lock(tmp_path):
 
 
 # Item 7: SQLite temporary storage.
-def test_confined_spill_succeeds_and_fails_without_the_pragma(tmp_path):
+@pytest.mark.parametrize(
+    ("variant", "inside", "temp_store", "error_code", "opened_spill_file"),
+    [
+        pytest.param("as_shipped", False, 2, None, False, id="shipped-memory"),
+        pytest.param("confined_file", True, 1, None, True, id="confined-inside"),
+        pytest.param(
+            "confined_file", False, 1, sqlite3.SQLITE_CANTOPEN, False, id="confined-outside",
+        ),
+        pytest.param("unconfined_file", False, 1, None, True, id="unconfined-outside"),
+    ],
+)
+def test_sqlite_spill_respects_scheduled_boundary(
+    tmp_path, monkeypatch, variant, inside, temp_store, error_code, opened_spill_file,
+):
     home = _home(tmp_path)
-    assert _report(_probe(home, tmp_path, "sqlite_spill", "as_shipped")) == {
-        "temp_store": 2, "spill": "ok",
-    }
-    without = _report(_probe(home, tmp_path, "sqlite_spill", "without_pragma"))
-    assert without == {
-        "temp_store": 2, "spill": "OperationalError: unable to open database file",
+    root = home / ".local" / "state" / "eom-email-watcher" if inside else tmp_path
+    spill_directory = root / "sqlite-temp"
+    spill_directory.mkdir(mode=0o700)
+    # Set the destination before the child imports SQLite, including builds that cache it.
+    monkeypatch.setenv("SQLITE_TMPDIR", str(spill_directory.resolve()))
+    assert _report(_probe(home, tmp_path, "sqlite_spill", variant)) == {
+        "temp_store": temp_store,
+        "error_code": error_code,
+        "opened_spill_file": opened_spill_file,
     }
 
 
