@@ -14,11 +14,13 @@ import errno
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from eom_email_watcher import cli, confinement
@@ -221,20 +223,42 @@ SELECT count(*) FROM (SELECT b FROM spill ORDER BY b);
 """
 
 
-def sqlite_spill(base: Path, variant: str) -> dict[str, object]:
-    """Verification item 7: a spill through Store.connection in a confined process."""
-    with confinement.scheduled_run(DEFAULT_CONFIG):
+def _has_open_spill_file(directory: Path) -> bool:
+    # SQLite may unlink its temp file immediately, while the descriptor stays open.
+    for descriptor in Path("/proc/self/fd").iterdir():
+        try:
+            target = descriptor.readlink()
+        except FileNotFoundError:
+            continue
+        if target.is_relative_to(directory):
+            return True
+    return False
+
+
+def sqlite_spill(variant: str) -> dict[str, object]:
+    """Verification item 7: exercise Store with an explicit SQLite temp destination."""
+    directory = Path(os.environ["SQLITE_TMPDIR"])
+    scope = (
+        nullcontext() if variant == "unconfined_file" else confinement.scheduled_run(DEFAULT_CONFIG)
+    )
+    with scope:
         store = Store(confinement.write_roots().state / "spill.sqlite3")
         with store.connection() as connection:
+            if variant != "as_shipped":
+                connection.execute("PRAGMA temp_store = FILE")
             temp_store = connection.execute("PRAGMA temp_store").fetchone()[0]
-            if variant == "without_pragma":
-                connection.execute("PRAGMA temp_store = DEFAULT")
             try:
                 connection.executescript(SPILL)
-                result = "ok"
-            except Exception as exc:
-                result = f"{type(exc).__name__}: {exc}"
-    return {"temp_store": temp_store, "spill": result}
+            except sqlite3.OperationalError as exc:
+                error_code = exc.sqlite_errorcode
+            else:
+                error_code = None
+            opened_spill_file = _has_open_spill_file(directory)
+    return {
+        "temp_store": temp_store,
+        "error_code": error_code,
+        "opened_spill_file": opened_spill_file,
+    }
 
 
 def reload_outside(base: Path) -> dict[str, str]:
@@ -267,7 +291,7 @@ def main() -> None:
     elif case == "reload_outside":
         report = reload_outside(base_path)
     elif case == "sqlite_spill":
-        report = sqlite_spill(base_path, rest[0])
+        report = sqlite_spill(rest[0])
     else:
         raise SystemExit(f"unknown case {case}")
     print(json.dumps(report))
