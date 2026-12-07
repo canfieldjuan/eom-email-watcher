@@ -17,6 +17,111 @@ from eom_email_watcher import windows_cutover
 from eom_email_watcher.source_locks import SOURCE_LOCK_PROTOCOL, SourceProtocolUnavailable
 
 
+@pytest.mark.parametrize(
+    "fault", ["none", "marker", "unexpected", "intact-refusal", "intact-unqualified"],
+)
+def test_runtime_admission_records_damaged_arms_and_qualifies_intact(tmp_path, monkeypatch, fault):
+    import sqlite3
+    import subprocess
+    from contextlib import contextmanager
+
+    import prove_windows_cutover as proof
+    from smoke_packaged_engine import PackagedEngineSmokeError
+    from test_engine_api import write_config
+
+    from eom_email_watcher import engine_api, source_locks, windows_engine_payload
+    from eom_email_watcher.db import Store
+
+    config = tmp_path / "config.toml"
+    write_config(config, include_senders=False)
+    database = tmp_path / "watcher.sqlite3"
+    Store(database).initialize()
+    with sqlite3.connect(database) as db:
+        db.execute("DELETE FROM maintenance_state WHERE key='source_lock_protocol'")
+
+    engine = tmp_path / "engine.exe"
+    image = b"public fixture engine"
+    engine.write_bytes(image)
+    runtime = engine.with_name(windows_engine_payload.RUNTIME_DIRECTORY)
+    victim = runtime / "tzdata" / "zoneinfo" / "Antarctica" / "Troll"
+    victim.parent.mkdir(parents=True)
+    original = b"public fixture timezone"
+    victim.write_bytes(original)
+    extra = runtime / "ew-cutover-proof-extra.bin"
+    inventory = windows_engine_payload.collect_runtime(runtime).model_dump_json().encode()
+
+    def embedded_inventory(content):
+        assert content == image
+        return inventory
+
+    @contextmanager
+    def installed_admission():
+        if fault != "marker":
+            try:
+                windows_engine_payload.verify_packaged_runtime(engine)
+            except (OSError, ValueError) as exc:
+                raise SourceProtocolUnavailable("fixture runtime differs") from exc
+            if fault == "intact-unqualified":
+                raise SourceProtocolUnavailable("public intact runtime deferral")
+        yield
+
+    runtime_from_config = engine_api.runtime_from_config
+
+    def open_runtime(config, **kwargs):
+        result = runtime_from_config(config, **kwargs)
+        if fault == "unexpected" and not victim.exists():
+            raise RuntimeError("public unexpected failure")
+        if extra.exists():
+            raise SourceProtocolUnavailable("public refusal")
+        if fault == "intact-refusal" and proof._source_marker(database) == SOURCE_LOCK_PROTOCOL:
+            raise SourceProtocolUnavailable("public intact runtime refusal")
+        return result
+
+    requests = []
+
+    def packaged_engine(command, *, input, **kwargs):
+        assert command == [str(engine)]
+        request = json.loads(input)
+        assert request["config_path"] == str(config)
+        requests.append(request)
+        response = engine_api._response(request)
+        return subprocess.CompletedProcess(
+            command, 0 if response["ok"] else 2, json.dumps(response), "",
+        )
+
+    monkeypatch.setattr(windows_engine_payload, "embedded_inventory", embedded_inventory)
+    monkeypatch.setattr(source_locks, "_cutover_admission", installed_admission)
+    monkeypatch.setattr(engine_api, "runtime_from_config", open_runtime)
+    monkeypatch.setattr(subprocess, "run", packaged_engine)
+
+    if fault == "marker":
+        with pytest.raises(AssertionError, match="Damaged runtime qualified: missing"):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    elif fault == "intact-unqualified":
+        with pytest.raises(AssertionError, match="Intact runtime did not qualify"):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    elif fault in {"unexpected", "intact-refusal"}:
+        code = "runtime_error" if fault == "unexpected" else "connect_queue_unavailable"
+        with pytest.raises(PackagedEngineSmokeError, match=code):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    else:
+        result = proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+        damaged = result["damaged_runtime"]
+        assert {arm: row["outcome"] for arm, row in damaged.items()} == {
+            "missing": "success", "substituted": "success", "extra": "connect_queue_unavailable",
+        }
+        assert all(row["source_lock_protocol"] is None for row in damaged.values())
+        assert all(row["store_open_seconds"] >= 0 for row in damaged.values())
+        assert result["accepted_store_open_seconds"] >= 0
+        assert proof._source_marker(database) == SOURCE_LOCK_PROTOCOL
+        assert [request["operation"] for request in requests] == [
+            "config.admission.snapshot", "host.operation_lock",
+        ] * 4
+
+    assert victim.read_bytes() == original
+    assert not extra.exists()
+
+
 def _simulate_windows_storage(monkeypatch):
     from types import SimpleNamespace
 

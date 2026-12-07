@@ -21,6 +21,7 @@ EXPECTED_MAIL_PROVIDERS = ("gmail", "microsoft365")
 PUBLIC_FAILURE_CODES = frozenset(
     {
         "configuration_error",
+        "connect_queue_unavailable",
         "conflict",
         "internal_error",
         "invalid_request",
@@ -34,6 +35,13 @@ PUBLIC_FAILURE_CODES = frozenset(
 
 class PackagedEngineSmokeError(RuntimeError):
     pass
+
+
+class PackagedEngineRequestError(PackagedEngineSmokeError):
+    def __init__(self, operation: str, returncode: int, public_code: str | None) -> None:
+        self.public_code = public_code
+        detail = f"engine code {public_code}" if public_code else "diagnostic omitted"
+        super().__init__(f"Packaged engine {operation} exited {returncode}: {detail}")
 
 
 def verify_bundled_connect_data(binary: Path, *, require_windows_runtime: bool = False) -> None:
@@ -103,10 +111,8 @@ def _request(
         timeout=ENGINE_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
-        failure_code = _public_failure_code(result.stdout, operation)
-        detail = f"engine code {failure_code}" if failure_code else "diagnostic omitted"
-        raise PackagedEngineSmokeError(
-            f"Packaged engine {operation} exited {result.returncode}: {detail}"
+        raise PackagedEngineRequestError(
+            operation, result.returncode, _public_failure_code(result.stdout, operation),
         )
     try:
         response = json.loads(result.stdout)

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from probe_windows_cutover_context import assert_standard_context, parse_tokens, token_profile
-from smoke_packaged_engine import _request
+from smoke_packaged_engine import PackagedEngineRequestError, _request, _snapshot_admission_token
 from windows_cutover_parity import installer_manifest
 from windows_cutover_process_fixture import (
     ScheduledActor,
@@ -64,15 +64,27 @@ def prove_runtime_admission(
     original = victim.read_bytes()
     extra = runtime / "ew-cutover-proof-extra.bin"
 
-    def open_store() -> float:
-        start = time.perf_counter()
-        _request(
-            engine, config_path=config, operation="host.operation_lock", payload=None,
+    def open_store(*, allow_unavailable: bool = False) -> tuple[str, float]:
+        snapshot = _request(
+            engine, config_path=config, operation="config.admission.snapshot", payload=None,
             working_directory=folder, environment=environment,
         )
-        return time.perf_counter() - start
+        admission_token = _snapshot_admission_token(snapshot)
+        start = time.perf_counter()
+        outcome = "success"
+        try:
+            _request(
+                engine, config_path=config, operation="host.operation_lock", payload=None,
+                working_directory=folder, environment=environment,
+                admission_token=admission_token,
+            )
+        except PackagedEngineRequestError as exc:
+            if not allow_unavailable or exc.public_code != "connect_queue_unavailable":
+                raise
+            outcome = exc.public_code
+        return outcome, time.perf_counter() - start
 
-    refused = {}
+    damaged = {}
     for change in ("missing", "substituted", "extra"):
         if change == "missing":
             victim.unlink()
@@ -82,8 +94,14 @@ def prove_runtime_admission(
             with extra.open("xb") as stream:
                 stream.write(b"unexpected runtime fixture")
         try:
-            refused[change] = open_store()
-            assert _source_marker(database) is None, f"Damaged runtime qualified: {change}"
+            outcome, elapsed = open_store(allow_unavailable=True)
+            marker = _source_marker(database)
+            damaged[change] = {
+                "outcome": outcome,
+                "store_open_seconds": elapsed,
+                "source_lock_protocol": marker,
+            }
+            assert marker is None, f"Damaged runtime qualified: {change}"
         finally:
             if change == "extra":
                 extra.unlink()
@@ -91,9 +109,9 @@ def prove_runtime_admission(
                 victim.write_bytes(original)
 
     verify_packaged_runtime(engine)
-    accepted_seconds = open_store()
+    _, accepted_seconds = open_store()
     assert _source_marker(database) == "source-stripe-v1", "Intact runtime did not qualify"
-    return {"refused_with_no_marker": refused, "accepted_store_open_seconds": accepted_seconds}
+    return {"damaged_runtime": damaged, "accepted_store_open_seconds": accepted_seconds}
 
 
 def package_program_paths(payload, hooks):
