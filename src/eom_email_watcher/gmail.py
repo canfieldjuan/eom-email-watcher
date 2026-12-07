@@ -9,22 +9,24 @@ import sys
 import unicodedata
 import zlib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httplib2
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from pydantic import BaseModel, ConfigDict, Field
+from urllib3.exceptions import HTTPError as WireReadError
 
 from . import private_storage
 from .config import normalize_address
@@ -64,6 +66,11 @@ MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES = MAX_GMAIL_LABEL_CATALOG_BYTES + 65_536
 MAX_GMAIL_LABEL_COUNT = 10_000
 MAX_GMAIL_LABEL_ID_BYTES = 512
 MAX_GMAIL_LABEL_NAME_BYTES = 1_024
+# V1d uses the reviewed V1c source byte budget for the complete raw message.
+MAX_LEAD_RAW_BYTES = 2_097_152
+_MAX_LEAD_RAW_BASE64 = ((MAX_LEAD_RAW_BYTES + 2) // 3) * 4
+_MAX_LEAD_RAW_JSON_BYTES = _MAX_LEAD_RAW_BASE64 + MAX_GMAIL_LABEL_CATALOG_BYTES
+_MAX_LEAD_RAW_WIRE_BYTES = _MAX_LEAD_RAW_BASE64 + MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES
 MAX_GMAIL_RECOVERY_PAGE_IDS = 200
 MAX_GMAIL_PAGE_TOKEN_BYTES = 8_192
 GMAIL_LABELS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/labels"
@@ -107,8 +114,22 @@ class GmailRecoveryPageTokenInvalid(GmailError):
     code = "gmail_recovery_page_token_invalid"
 
 
-class _GmailLabelCatalogReadUnavailable(Exception):
+class _GmailResponseReadUnavailable(Exception):
     """A successful response body could not be read to completion."""
+
+
+class GmailRawMessageInvalid(MailboxMessageInvalid):
+    """The selected raw message response cannot be used as source evidence."""
+
+    def __init__(self) -> None:
+        super().__init__("gmail_raw_message_invalid", "Invalid Gmail raw message response")
+
+
+class _GmailRawSession(AuthorizedSession):
+    def get_redirect_target(self, response: object) -> None:
+        # Requests reads the redirect body to construct Response.next even if
+        # allow_redirects is false. This capture must read only bounded 200 responses.
+        return None
 
 
 class StaleHistoryCursor(GmailError, StaleMailboxCursor):
@@ -251,6 +272,24 @@ class GmailLabel:
     label_type: Literal["user", "system"]
 
 
+@dataclass(frozen=True)
+class GmailRawMessage:
+    message_id: str
+    label_ids: frozenset[str]
+    raw: bytes = field(repr=False)
+
+
+class _LeadRawResponse(BaseModel):
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
+    id: str
+    label_ids: list[str] = Field(alias="labelIds")
+    raw: Annotated[
+        str,
+        Field(min_length=2, max_length=_MAX_LEAD_RAW_BASE64, pattern=r"^[A-Za-z0-9_-]+={0,2}$"),
+    ]
+
+
 def decode_gmail_label_catalog(
     body: bytes,
     *,
@@ -323,6 +362,20 @@ def decode_gmail_label_catalog(
 
 
 def _bounded_gmail_label_response_body(response: object) -> bytes | None:
+    return _bounded_gmail_response_body(
+        response,
+        max_body_bytes=MAX_GMAIL_LABEL_CATALOG_BYTES,
+        max_wire_bytes=MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES,
+    )
+
+
+def _bounded_gmail_response_body(
+    response: object,
+    *,
+    max_body_bytes: int,
+    max_wire_bytes: int,
+    remaining_timeout: Callable[[], float] | None = None,
+) -> bytes | None:
     headers = getattr(response, "headers", {})
     if not hasattr(headers, "get"):
         return None
@@ -339,7 +392,10 @@ def _bounded_gmail_label_response_body(response: object) -> bytes | None:
     expected_length: int | None = None
     if content_length is not None:
         if isinstance(content_length, str) and content_length.strip().isdecimal():
-            expected_length = int(content_length.strip())
+            try:
+                expected_length = int(content_length.strip())
+            except ValueError:
+                return None
         elif (
             isinstance(content_length, int)
             and not isinstance(content_length, bool)
@@ -348,16 +404,17 @@ def _bounded_gmail_label_response_body(response: object) -> bytes | None:
             expected_length = content_length
         else:
             return None
-        if expected_length > MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES:
+        if expected_length > max_wire_bytes:
             return None
         if (
             encoding == "identity"
             and expected_length is not None
-            and expected_length > MAX_GMAIL_LABEL_CATALOG_BYTES
+            and expected_length > max_body_bytes
         ):
             return None
     raw = getattr(response, "raw", None)
-    raw_read = getattr(raw, "read", None)
+    # read1 gives the deadline check a chance between transport reads.
+    raw_read = getattr(raw, "read" if remaining_timeout is None else "read1", None)
     if not callable(raw_read):
         return None
     decompressor = None
@@ -367,41 +424,38 @@ def _bounded_gmail_label_response_body(response: object) -> bytes | None:
         decompressor = zlib.decompressobj(zlib.MAX_WBITS)
     body = bytearray()
     wire_length = 0
-    try:
-        while True:
-            remaining_wire = MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES + 1 - wire_length
+    while True:
+        if remaining_timeout is not None:
+            validate_operation_timeout(remaining_timeout())
+        remaining_wire = max_wire_bytes + 1 - wire_length
+        try:
             chunk = raw_read(min(65_536, remaining_wire), decode_content=False)
-            if not isinstance(chunk, bytes):
-                return None
-            if not chunk:
-                break
-            wire_length += len(chunk)
-            if wire_length > MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES:
-                return None
-            if decompressor is None:
-                body.extend(chunk[: MAX_GMAIL_LABEL_CATALOG_BYTES + 1 - len(body)])
-            else:
-                remaining = MAX_GMAIL_LABEL_CATALOG_BYTES + 1 - len(body)
-                body.extend(decompressor.decompress(chunk, remaining))
-                if decompressor.unused_data or decompressor.unconsumed_tail:
-                    return None
-            if len(body) > MAX_GMAIL_LABEL_CATALOG_BYTES:
-                return None
-        if expected_length is not None and wire_length != expected_length:
+        except (OSError, RuntimeError, WireReadError) as exc:
+            raise _GmailResponseReadUnavailable from exc
+        except (TypeError, ValueError):
             return None
-        if decompressor is not None:
-            remaining = MAX_GMAIL_LABEL_CATALOG_BYTES + 1 - len(body)
-            body.extend(decompressor.flush(remaining))
-            if (
-                len(body) > MAX_GMAIL_LABEL_CATALOG_BYTES
-                or not decompressor.eof
-                or decompressor.unused_data
-                or decompressor.unconsumed_tail
-            ):
+        if not isinstance(chunk, bytes):
+            return None
+        if not chunk:
+            break
+        wire_length += len(chunk)
+        if wire_length > max_wire_bytes:
+            return None
+        remaining = max_body_bytes + 1 - len(body)
+        if decompressor is None:
+            body.extend(chunk[:remaining])
+        else:
+            try:
+                body.extend(decompressor.decompress(chunk, remaining))
+            except zlib.error:
                 return None
-    except (OSError, RuntimeError) as exc:
-        raise _GmailLabelCatalogReadUnavailable from exc
-    except (TypeError, ValueError, zlib.error):
+            if decompressor.unused_data or decompressor.unconsumed_tail:
+                return None
+        if len(body) > max_body_bytes:
+            return None
+    if expected_length is not None and wire_length != expected_length:
+        return None
+    if decompressor is not None and not decompressor.eof:
         return None
     return bytes(body)
 
@@ -564,6 +618,35 @@ def _validated_label_ids(
             "Gmail message metadata contained invalid label IDs",
         ) from exc
     return labels
+
+
+def _decode_lead_raw_message(
+    body: bytes, message_id: str, scope: frozenset[str],
+) -> GmailRawMessage:
+    try:
+        document = _LeadRawResponse.model_validate(json.loads(
+            body.decode("utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_json_numeric_constant,
+        ))
+        labels = _validated_label_ids({"labelIds": document.label_ids}, require_complete=True)
+    except (ValueError, RecursionError, MailboxMessageInvalid):
+        raise GmailRawMessageInvalid from None
+    if document.id != message_id:
+        raise GmailRawMessageInvalid
+    if not (locations_from_labels(labels) & scope):
+        raise MailboxMessageOutsideScope("Gmail raw message is outside the selected folders")
+    unpadded = document.raw.rstrip("=")
+    if len(unpadded) * 3 // 4 > MAX_LEAD_RAW_BYTES:
+        raise GmailRawMessageInvalid
+    try:
+        raw = base64.b64decode(unpadded + "=" * (-len(unpadded) % 4), b"-_", validate=True)
+    except binascii.Error:
+        raise GmailRawMessageInvalid from None
+    canonical = base64.urlsafe_b64encode(raw).decode("ascii")
+    if document.raw not in {canonical, canonical.rstrip("=")}:
+        raise GmailRawMessageInvalid
+    return GmailRawMessage(document.id, labels, raw)
 
 
 def parse_metadata(message: dict[str, Any]) -> MessageMetadata:
@@ -1083,6 +1166,63 @@ class GmailGateway:
 
     def full_payload(self, message_id: str) -> dict[str, Any]:
         return self._full_message(message_id).get("payload") or {}
+
+    def lead_raw_message(
+        self,
+        message_id: str,
+        *,
+        mailbox_identity_key: str,
+        scope: frozenset[str],
+        remaining_timeout: Callable[[], float],
+    ) -> GmailRawMessage:
+        """Fetch exact transient bytes for a prepared V1d capture on this account."""
+        scope = validate_content_scope(scope)
+        if not scope or mailbox_identity_key != self.mailbox_identity_key():
+            raise MailboxMessageOutsideScope("Gmail raw message is outside the selected mailbox")
+        if self._credentials is None:
+            raise GmailAuthorizationRejected("Gmail raw message transport is unavailable")
+        request = self.service.users().messages().get(
+            userId="me", id=message_id, format="raw", fields="id,labelIds,raw",
+        )
+        timeout = validate_operation_timeout(remaining_timeout())
+        try:
+            with (
+                # A 401 must close this stream. Google Auth's post-401 refresh
+                # recursively sends another request before returning the response.
+                _GmailRawSession(self._credentials, max_refresh_attempts=0) as session,
+                session.get(
+                    request.uri,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=timeout,
+                    max_allowed_time=timeout,
+                ) as response,
+            ):
+                if response.status_code == 401:
+                    raise GmailAuthorizationRejected("Gmail rejected the configured authorization")
+                if response.status_code in {404, 410}:
+                    raise MessageUnavailable("Gmail raw message is unavailable")
+                if response.status_code != 200:
+                    raise GmailError("Gmail raw message request failed")
+                body = _bounded_gmail_response_body(
+                    response,
+                    max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,
+                    max_wire_bytes=_MAX_LEAD_RAW_WIRE_BYTES,
+                    remaining_timeout=remaining_timeout,
+                )
+        except RefreshError as exc:
+            if _classify_refresh_error(exc) == "rejected":
+                raise GmailAuthorizationRejected(
+                    "Gmail rejected the configured authorization"
+                ) from None
+            raise GmailError("Gmail authorization refresh failed; retry") from None
+        except (OSError, TransportError, _GmailResponseReadUnavailable):
+            raise GmailError("Gmail raw message fetch timed out or failed") from None
+        if body is None:
+            raise GmailRawMessageInvalid
+        result = _decode_lead_raw_message(body, message_id, scope)
+        validate_operation_timeout(remaining_timeout())
+        return result
 
     def _scoped_full_message(self, message_id: str, scope: frozenset[str]):
         scope = validate_content_scope(scope)
