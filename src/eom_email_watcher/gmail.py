@@ -8,13 +8,14 @@ import math
 import sys
 import unicodedata
 import zlib
-from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from threading import Event, Timer
+from socket import SocketIO
+from time import monotonic
 from typing import Annotated, Any, Literal
 
 import httplib2
@@ -29,6 +30,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from pydantic import BaseModel, ConfigDict, Field
 from urllib3.exceptions import HTTPError as WireReadError
+from urllib3.response import HTTPResponse
 
 from . import private_storage
 from .config import normalize_address
@@ -135,26 +137,35 @@ class _GmailRawSession(AuthorizedSession):
 
 
 @contextmanager
-def _gmail_raw_body_deadline(shutdown: Callable[[], None], seconds: float):
-    """Interrupt a blocking RAW read even when the peer sends no more bytes."""
-    expired = Event()
+def _gmail_raw_read_budget(response: HTTPResponse, deadline: float) -> Iterator[None]:
+    """Apply the body deadline to each socket receive, including HTTP framing."""
+    if response.closed:
+        yield
+        return
+    # The pooled connection may already have handed off the socket for
+    # Connection: close. The pinned urllib3 response retains the stdlib
+    # response, whose buffered file still owns the exact TLS SocketIO.
+    stream = getattr(response._original_response, "fp", None)
+    wire = getattr(stream, "raw", None)
+    if not isinstance(wire, SocketIO):
+        raise _GmailResponseReadUnavailable
+    sock = wire._sock
+    receive = wire.readinto
 
-    def interrupt() -> None:
-        expired.set()
-        # The response may have reached EOF just before the watchdog fired.
-        with suppress(OSError, RuntimeError, ValueError):
-            shutdown()
+    def readinto(buffer: bytearray | memoryview) -> int | None:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Gmail RAW body deadline expired")
+        sock.settimeout(remaining)
+        return receive(buffer)
 
-    watchdog = Timer(seconds, interrupt)
-    watchdog.start()
+    # The buffered reader can make multiple receives in a single read1,
+    # for example while finishing a chunk-size line. Bind at the raw file.
+    wire.readinto = readinto
     try:
         yield
     finally:
-        watchdog.cancel()
-        # Finish any expiry callback before the response/session is closed.
-        watchdog.join()
-    if expired.is_set():
-        raise _GmailResponseReadUnavailable
+        del wire.readinto
 
 
 class StaleHistoryCursor(GmailError, StaleMailboxCursor):
@@ -1230,9 +1241,7 @@ class GmailGateway:
                 if response.status_code != 200:
                     raise GmailError("Gmail raw message request failed")
                 remaining = validate_operation_timeout(remaining_timeout())
-                # urllib3 retains the response's socket shutdown even when
-                # the connection no longer owns a socket (Connection: close).
-                with _gmail_raw_body_deadline(response.raw.shutdown, remaining):
+                with _gmail_raw_read_budget(response.raw, monotonic() + min(timeout, remaining)):
                     body = _bounded_gmail_response_body(
                         response,
                         max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,

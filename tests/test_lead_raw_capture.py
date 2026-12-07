@@ -4,7 +4,9 @@ import base64
 import gzip
 import io
 import json
+import socket
 import ssl
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -54,10 +56,6 @@ class _Wire(io.BytesIO):
         self.requests.append(size)
         return super().read1(size)
 
-    def shutdown(self):
-        pass
-
-
 class _Response:
     def __init__(self, body, *, headers=None, status=200):
         self.raw = _Wire(body)
@@ -78,6 +76,9 @@ def capture(monkeypatch):
     credentials = object()
     gateway = gmail.GmailGateway(request, IDENTITY, credentials)
     calls = []
+    # This in-memory wire never blocks. The loopback TLS cases exercise the
+    # installed Requests/urllib3 response and its actual socket binding.
+    monkeypatch.setattr(gmail, "_gmail_raw_read_budget", lambda *_: nullcontext(), raising=False)
 
     def read(response, **changes):
         class Session:
@@ -464,32 +465,59 @@ def test_raw_capture_rechecks_deadline_across_reads(capture, failure_check):
     assert len(response.raw.requests) == max(failure_check - 3, 0)
 
 
-def test_raw_capture_discards_buffer_if_expiry_races_response_close(capture, monkeypatch):
+def test_raw_budget_sets_read_timeout_before_each_socket_receive(monkeypatch):
+    client, peer = socket.socketpair()
+    with client, peer, client.makefile("rb") as stream:
+        reply = SimpleNamespace(closed=False, _original_response=SimpleNamespace(fp=stream))
+        original = stream.raw.readinto
+        times = iter((7.0, 9.0, 10.0))
+        monkeypatch.setattr(gmail, "monotonic", lambda: next(times), raising=False)
+        peer.sendall(b"abc")
+        with gmail._gmail_raw_read_budget(reply, 10.0):
+            assert stream.read1(1) == b"a"
+            assert client.gettimeout() == 3.0
+            assert stream.read1(1) == b"b"
+            assert client.gettimeout() == 1.0
+            with pytest.raises(TimeoutError):
+                stream.read1(1)
+        assert stream.raw.readinto == original
+        assert stream.read1(1) == b"c"
+
+
+def test_raw_budget_refuses_an_open_response_without_a_socket():
+    reply = SimpleNamespace(closed=False, _original_response=None)
+    with pytest.raises(gmail._GmailResponseReadUnavailable), gmail._gmail_raw_read_budget(reply, 1):
+        pytest.fail("an unbounded open response reached the RAW reader")
+
+
+def test_raw_budget_covers_multiple_receives_in_one_buffered_read(monkeypatch):
+    client, peer = socket.socketpair()
+    with client, peer, client.makefile("rb") as stream:
+        client.settimeout(0.5)
+        reply = SimpleNamespace(closed=False, _original_response=SimpleNamespace(fp=stream))
+        times = iter((9.0, 10.0))
+        monkeypatch.setattr(gmail, "monotonic", lambda: next(times))
+        peer.sendall(b"partial line")
+        with (
+            gmail._gmail_raw_read_budget(reply, 10.0),
+            pytest.raises(TimeoutError, match="Gmail RAW body deadline expired"),
+        ):
+            stream.readline()
+
+
+def test_raw_body_budget_cannot_extend_original_request_limit(capture, monkeypatch):
     read, _, _ = capture
-    response = _Response(_body())
-    cancelled = Event()
+    deadlines = []
 
-    class ExpiringTimer:
-        def __init__(self, seconds, interrupt):
-            assert seconds == 5.0
-            self.interrupt = interrupt
+    def budget(raw, deadline):
+        deadlines.append(deadline)
+        return nullcontext()
 
-        def start(self):
-            pass
-
-        def cancel(self):
-            cancelled.set()
-
-        def join(self):
-            # The callback already started when the read finished. Joining
-            # must settle the expiry before buffered bytes can be released.
-            assert cancelled.is_set() and not response.closed
-            self.interrupt()
-
-    monkeypatch.setattr(gmail, "Timer", ExpiringTimer)
-    with pytest.raises(gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"):
-        read(response)
-    assert response.closed
+    monkeypatch.setattr(gmail, "_gmail_raw_read_budget", budget)
+    monkeypatch.setattr(gmail, "monotonic", lambda: 20.0)
+    remaining = iter((1.0, 5.0, 4.0, 3.0, 2.0))
+    assert read(_Response(_body()), remaining_timeout=lambda: next(remaining)).raw == RAW
+    assert deadlines == [21.0]
 
 
 @pytest.mark.parametrize("framing", ["content-length", "close-delimited"])
