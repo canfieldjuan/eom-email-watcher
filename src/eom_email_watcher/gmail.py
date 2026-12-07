@@ -9,10 +9,12 @@ import sys
 import unicodedata
 import zlib
 from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Event, Timer
 from typing import Annotated, Any, Literal
 
 import httplib2
@@ -130,6 +132,29 @@ class _GmailRawSession(AuthorizedSession):
         # Requests reads the redirect body to construct Response.next even if
         # allow_redirects is false. This capture must read only bounded 200 responses.
         return None
+
+
+@contextmanager
+def _gmail_raw_body_deadline(shutdown: Callable[[], None], seconds: float):
+    """Interrupt a blocking RAW read even when the peer sends no more bytes."""
+    expired = Event()
+
+    def interrupt() -> None:
+        expired.set()
+        # The response may have reached EOF just before the watchdog fired.
+        with suppress(OSError, RuntimeError, ValueError):
+            shutdown()
+
+    watchdog = Timer(seconds, interrupt)
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.cancel()
+        # Finish any expiry callback before the response/session is closed.
+        watchdog.join()
+    if expired.is_set():
+        raise _GmailResponseReadUnavailable
 
 
 class StaleHistoryCursor(GmailError, StaleMailboxCursor):
@@ -1204,12 +1229,16 @@ class GmailGateway:
                     raise MessageUnavailable("Gmail raw message is unavailable")
                 if response.status_code != 200:
                     raise GmailError("Gmail raw message request failed")
-                body = _bounded_gmail_response_body(
-                    response,
-                    max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,
-                    max_wire_bytes=_MAX_LEAD_RAW_WIRE_BYTES,
-                    remaining_timeout=remaining_timeout,
-                )
+                remaining = validate_operation_timeout(remaining_timeout())
+                # urllib3 retains the response's socket shutdown even when
+                # the connection no longer owns a socket (Connection: close).
+                with _gmail_raw_body_deadline(response.raw.shutdown, remaining):
+                    body = _bounded_gmail_response_body(
+                        response,
+                        max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,
+                        max_wire_bytes=_MAX_LEAD_RAW_WIRE_BYTES,
+                        remaining_timeout=remaining_timeout,
+                    )
         except RefreshError as exc:
             if _classify_refresh_error(exc) == "rejected":
                 raise GmailAuthorizationRejected(
