@@ -174,6 +174,8 @@ def smoke_packaged_engine(
     expected_entitlement_state: str,
     expected_mail_providers: tuple[str, ...] = (),
     catalog_entitlement: Path | None = None,
+    *,
+    require_windows_runtime: bool = False,
 ) -> None:
     if not binary.is_file():
         raise PackagedEngineSmokeError("Packaged engine is not a regular file")
@@ -185,7 +187,17 @@ def smoke_packaged_engine(
     with tempfile.TemporaryDirectory(prefix="eom-mail-engine-smoke-") as temporary_value:
         temporary = Path(temporary_value)
         isolated_binary = temporary / binary.name
-        shutil.copy2(binary, isolated_binary)
+        if require_windows_runtime:
+            from build_desktop_sidecar import publish_windows_sidecar
+
+            try:
+                publish_windows_sidecar(binary, isolated_binary)
+            except (OSError, ValueError) as exc:
+                raise PackagedEngineSmokeError(
+                    "Packaged engine Windows runtime staging failed"
+                ) from exc
+        else:
+            shutil.copy2(binary, isolated_binary)
         if os.name != "nt":
             isolated_binary.chmod(0o755)
 
@@ -371,6 +383,7 @@ def main() -> None:
             args.expected_entitlement_state,
             tuple(args.expected_mail_provider),
             args.catalog_entitlement,
+            require_windows_runtime=args.require_windows_runtime,
         )
     except PackagedEngineSmokeError as exc:
         print(str(exc), file=sys.stderr)

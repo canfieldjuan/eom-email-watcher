@@ -12,6 +12,8 @@ from types import ModuleType
 
 import pytest
 
+from eom_email_watcher import windows_engine_payload
+
 
 def _load_builder() -> ModuleType:
     path = Path(__file__).parents[1] / "scripts" / "build_desktop_sidecar.py"
@@ -243,12 +245,47 @@ def test_windows_first_run_initialization_loads_in_packaged_smoke_environment(
     assert load_config(config_path).poll_interval_minutes == 45
 
 
+@pytest.fixture
+def windows_smoke_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from PyInstaller.archive.writers import CArchiveWriter
+    from PyInstaller.utils.hooks import collect_data_files
+
+    binary = tmp_path / "engine.exe"
+    runtime = binary.with_name(windows_engine_payload.RUNTIME_DIRECTORY)
+    for source, destination in collect_data_files("connect_automate"):
+        target = runtime / destination / Path(source).name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    (runtime / "python313.dll").write_bytes(b"fixture Python DLL")
+    option = f"pyi-contents-directory {runtime.name}"
+    CArchiveWriter(str(binary), [(option, "", False, "o")], "python313.dll")
+    archive_bytes = binary.read_bytes()
+    inventory = windows_engine_payload.collect_runtime(runtime).model_dump_json().encode()
+
+    def embedded_inventory(image: bytes) -> bytes:
+        assert image == archive_bytes
+        return inventory
+
+    monkeypatch.setattr(windows_engine_payload, "embedded_inventory", embedded_inventory)
+    monkeypatch.setattr(smoke_packaged_engine.sys, "argv", [
+        "smoke", str(binary), "--require-windows-runtime",
+        "--expected-entitlement-state", "authority_unavailable",
+    ])
+    return binary
+
+
+@pytest.mark.parametrize("windows_runtime", [False, True], ids=["single-file", "one-folder"])
 def test_packaged_smoke_uses_owner_private_config_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    windows_runtime: bool,
 ) -> None:
-    binary = tmp_path / "engine"
-    binary.write_bytes(b"engine")
+    if windows_runtime:
+        binary = request.getfixturevalue("windows_smoke_binary")
+    else:
+        binary = tmp_path / "engine"
+        binary.write_bytes(b"engine")
     responses = {
         "config.initialize": {"data": {"settings": {"timezone": "America/Chicago"}}},
         "config.admission.snapshot": {
@@ -279,8 +316,17 @@ def test_packaged_smoke_uses_owner_private_config_parent(
     operations: list[str] = []
     watcher_tokens: list[object] = []
     observed_state_homes: list[Path] = []
+    launched_binaries: list[Path] = []
 
-    def request(*_args: object, **kwargs: object) -> dict[str, object]:
+    def record_launch(isolated_binary: Path) -> None:
+        launched_binaries.append(isolated_binary)
+        assert isolated_binary != binary
+        assert isolated_binary.read_bytes() == binary.read_bytes()
+        if windows_runtime:
+            windows_engine_payload.verify_packaged_runtime(isolated_binary)
+
+    def smoke_request(isolated_binary: Path, **kwargs: object) -> dict[str, object]:
+        record_launch(isolated_binary)
         config_path = kwargs["config_path"]
         assert isinstance(config_path, Path)
         assert config_path.parent.is_dir()
@@ -304,10 +350,13 @@ def test_packaged_smoke_uses_owner_private_config_parent(
             assert kwargs.get("admission_token") is None
         return responses[operation]
 
-    monkeypatch.setattr(smoke_packaged_engine, "_request", request)
-    monkeypatch.setattr(smoke_packaged_engine, "_cli_read", lambda *args: None)
+    monkeypatch.setattr(smoke_packaged_engine, "_request", smoke_request)
+    monkeypatch.setattr(smoke_packaged_engine, "_cli_read", lambda path, *_: record_launch(path))
 
-    smoke_packaged_engine.smoke_packaged_engine(binary, "authority_unavailable")
+    if windows_runtime:
+        smoke_packaged_engine.main()
+    else:
+        smoke_packaged_engine.smoke_packaged_engine(binary, "authority_unavailable")
     assert operations == [
         "config.initialize",
         "config.admission.snapshot",
@@ -317,8 +366,42 @@ def test_packaged_smoke_uses_owner_private_config_parent(
         "watcher.check",
     ]
     assert watcher_tokens == [ADMISSION_TOKEN]
+    assert len(launched_binaries) == len(operations) + 1
+    assert len(set(launched_binaries)) == 1
     assert len(set(observed_state_homes)) == 1
     assert observed_state_homes[0].parent.name == "private"
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_packaged_smoke_refuses_unverified_staged_windows_runtime(
+    windows_smoke_binary: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    damage: str,
+) -> None:
+    source_runtime = windows_smoke_binary.with_name(windows_engine_payload.RUNTIME_DIRECTORY)
+    copytree = shutil.copytree
+
+    def damage_runtime_copy(source, destination, *args, **kwargs):
+        if source == source_runtime:
+            if damage == "missing":
+                return destination
+            copytree(source, destination, *args, **kwargs)
+            (destination / "python313.dll").write_bytes(b"changed Python DLL")
+            return destination
+        return copytree(source, destination, *args, **kwargs)
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("Smoke launched before verifying the staged Windows runtime")
+
+    monkeypatch.setattr(shutil, "copytree", damage_runtime_copy)
+    monkeypatch.setattr(smoke_packaged_engine, "_request", unexpected_launch)
+    monkeypatch.setattr(smoke_packaged_engine, "_cli_read", unexpected_launch)
+
+    with pytest.raises(SystemExit) as exc:
+        smoke_packaged_engine.main()
+    assert exc.value.code == 2
+    assert "Packaged engine Windows runtime staging failed" in capsys.readouterr().err
 
 
 def test_packaged_smoke_rejects_unknown_expected_authority_state(tmp_path: Path) -> None:
