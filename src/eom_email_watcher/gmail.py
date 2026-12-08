@@ -1,24 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
 import json
 import math
+import os
+import ssl
 import sys
 import unicodedata
 import zlib
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from socket import SocketIO
 from time import monotonic
 from typing import Annotated, Any, Literal
 
 import httplib2
+import httpx
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from google.auth.exceptions import RefreshError, TransportError
@@ -29,8 +32,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from pydantic import BaseModel, ConfigDict, Field
+from requests.certs import where as requests_ca_bundle
 from urllib3.exceptions import HTTPError as WireReadError
-from urllib3.response import HTTPResponse
 
 from . import private_storage
 from .config import normalize_address
@@ -127,45 +130,6 @@ class GmailRawMessageInvalid(MailboxMessageInvalid):
 
     def __init__(self) -> None:
         super().__init__("gmail_raw_message_invalid", "Invalid Gmail raw message response")
-
-
-class _GmailRawSession(AuthorizedSession):
-    def get_redirect_target(self, response: object) -> None:
-        # Requests reads the redirect body to construct Response.next even if
-        # allow_redirects is false. This capture must read only bounded 200 responses.
-        return None
-
-
-@contextmanager
-def _gmail_raw_read_budget(response: HTTPResponse, deadline: float) -> Iterator[None]:
-    """Apply the body deadline to each socket receive, including HTTP framing."""
-    if response.closed:
-        yield
-        return
-    # The pooled connection may already have handed off the socket for
-    # Connection: close. The pinned urllib3 response retains the stdlib
-    # response, whose buffered file still owns the exact TLS SocketIO.
-    stream = getattr(response._original_response, "fp", None)
-    wire = getattr(stream, "raw", None)
-    if not isinstance(wire, SocketIO):
-        raise _GmailResponseReadUnavailable
-    sock = wire._sock
-    receive = wire.readinto
-
-    def readinto(buffer: bytearray | memoryview) -> int | None:
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Gmail RAW body deadline expired")
-        sock.settimeout(remaining)
-        return receive(buffer)
-
-    # The buffered reader can make multiple receives in a single read1,
-    # for example while finishing a chunk-size line. Bind at the raw file.
-    wire.readinto = readinto
-    try:
-        yield
-    finally:
-        del wire.readinto
 
 
 class StaleHistoryCursor(GmailError, StaleMailboxCursor):
@@ -397,22 +361,50 @@ def decode_gmail_label_catalog(
     return tuple(labels)
 
 
-def _bounded_gmail_label_response_body(response: object) -> bytes | None:
-    return _bounded_gmail_response_body(
-        response,
-        max_body_bytes=MAX_GMAIL_LABEL_CATALOG_BYTES,
-        max_wire_bytes=MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES,
-    )
+class _GmailBodyBuffer:
+    """Bound wire and decoded bytes for both streaming transports."""
+
+    def __init__(self, encoding: str, expected: int | None, body_limit: int, wire_limit: int):
+        self.expected = expected
+        self.body_limit = body_limit
+        self.wire_limit = wire_limit
+        self.wire_length = 0
+        self.body = bytearray()
+        self.decoder = None
+        if encoding == "gzip":
+            self.decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        elif encoding == "deflate":
+            self.decoder = zlib.decompressobj(zlib.MAX_WBITS)
+
+    def add(self, chunk: bytes) -> bool:
+        if not isinstance(chunk, bytes):
+            return False
+        self.wire_length += len(chunk)
+        if self.wire_length > self.wire_limit:
+            return False
+        remaining = self.body_limit + 1 - len(self.body)
+        if self.decoder is None:
+            self.body.extend(chunk[:remaining])
+        else:
+            try:
+                self.body.extend(self.decoder.decompress(chunk, remaining))
+            except zlib.error:
+                return False
+            if self.decoder.unused_data or self.decoder.unconsumed_tail:
+                return False
+        return len(self.body) <= self.body_limit
+
+    def finish(self) -> bytes | None:
+        if self.expected is not None and self.wire_length != self.expected:
+            return None
+        if self.decoder is not None and not self.decoder.eof:
+            return None
+        return bytes(self.body)
 
 
-def _bounded_gmail_response_body(
-    response: object,
-    *,
-    max_body_bytes: int,
-    max_wire_bytes: int,
-    remaining_timeout: Callable[[], float] | None = None,
-) -> bytes | None:
-    headers = getattr(response, "headers", {})
+def _gmail_body_buffer(
+    headers: object, *, max_body_bytes: int, max_wire_bytes: int,
+) -> _GmailBodyBuffer | None:
     if not hasattr(headers, "get"):
         return None
     content_encoding = headers.get("Content-Encoding")
@@ -448,52 +440,110 @@ def _bounded_gmail_response_body(
             and expected_length > max_body_bytes
         ):
             return None
-    raw = getattr(response, "raw", None)
-    # read1 gives the deadline check a chance between transport reads.
-    raw_read = getattr(raw, "read" if remaining_timeout is None else "read1", None)
-    if not callable(raw_read):
+    return _GmailBodyBuffer(encoding, expected_length, max_body_bytes, max_wire_bytes)
+
+
+def _bounded_gmail_label_response_body(response: object) -> bytes | None:
+    buffer = _gmail_body_buffer(
+        getattr(response, "headers", {}),
+        max_body_bytes=MAX_GMAIL_LABEL_CATALOG_BYTES,
+        max_wire_bytes=MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES,
+    )
+    read = getattr(getattr(response, "raw", None), "read", None)
+    if buffer is None or not callable(read):
         return None
-    decompressor = None
-    if encoding == "gzip":
-        decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
-    elif encoding == "deflate":
-        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
-    body = bytearray()
-    wire_length = 0
     while True:
-        if remaining_timeout is not None:
-            validate_operation_timeout(remaining_timeout())
-        remaining_wire = max_wire_bytes + 1 - wire_length
+        remaining = buffer.wire_limit + 1 - buffer.wire_length
         try:
-            chunk = raw_read(min(65_536, remaining_wire), decode_content=False)
+            chunk = read(min(65_536, remaining), decode_content=False)
         except (OSError, RuntimeError, WireReadError) as exc:
             raise _GmailResponseReadUnavailable from exc
         except (TypeError, ValueError):
             return None
-        if not isinstance(chunk, bytes):
+        if isinstance(chunk, bytes) and not chunk:
+            return buffer.finish()
+        if not buffer.add(chunk):
             return None
-        if not chunk:
-            break
-        wire_length += len(chunk)
-        if wire_length > max_wire_bytes:
-            return None
-        remaining = max_body_bytes + 1 - len(body)
-        if decompressor is None:
-            body.extend(chunk[:remaining])
-        else:
-            try:
-                body.extend(decompressor.decompress(chunk, remaining))
-            except zlib.error:
+
+
+def _new_gmail_raw_client() -> httpx.AsyncClient:
+    bundle = (
+        os.environ.get("REQUESTS_CA_BUNDLE")
+        or os.environ.get("CURL_CA_BUNDLE")
+        or requests_ca_bundle()
+    )
+    location = {"capath": bundle} if Path(bundle).is_dir() else {"cafile": bundle}
+    return httpx.AsyncClient(verify=ssl.create_default_context(**location), timeout=None)
+
+
+@dataclass(frozen=True)
+class _GmailAuthResponse:
+    status: int
+    headers: httpx.Headers
+    data: bytes = field(repr=False)
+
+
+class _GmailRawTransport:
+    """One deadline shared by credential transport and the RAW request."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+
+    @asynccontextmanager
+    async def client(self, timeout: float | None = None) -> AsyncIterator[httpx.AsyncClient]:
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        if timeout is not None:
+            remaining = min(remaining, timeout)
+        async with asyncio.timeout(remaining), _new_gmail_raw_client() as client:
+            yield client
+
+    def __call__(
+        self,
+        url: str,
+        method: str = "GET",
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> _GmailAuthResponse:
+        async def refresh() -> _GmailAuthResponse:
+            async with self.client(timeout) as client:
+                reply = await client.request(
+                    method, url, headers=headers, content=body, follow_redirects=True,
+                )
+                return _GmailAuthResponse(reply.status_code, reply.headers, reply.content)
+
+        return asyncio.run(refresh())
+
+    async def read(
+        self, uri: str, headers: dict[str, str], remaining_timeout: Callable[[], float],
+    ) -> bytes | None:
+        async with (
+            self.client() as client,
+            client.stream("GET", uri, headers=headers, follow_redirects=False) as response,
+        ):
+            if response.status_code == 401:
+                raise GmailAuthorizationRejected("Gmail rejected the configured authorization")
+            if response.status_code in {404, 410}:
+                raise MessageUnavailable("Gmail raw message is unavailable")
+            if response.status_code != 200:
+                raise GmailError("Gmail raw message request failed")
+            buffer = _gmail_body_buffer(
+                response.headers,
+                max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,
+                max_wire_bytes=_MAX_LEAD_RAW_WIRE_BYTES,
+            )
+            if buffer is None:
                 return None
-            if decompressor.unused_data or decompressor.unconsumed_tail:
-                return None
-        if len(body) > max_body_bytes:
-            return None
-    if expected_length is not None and wire_length != expected_length:
-        return None
-    if decompressor is not None and not decompressor.eof:
-        return None
-    return bytes(body)
+            chunks = response.aiter_raw(chunk_size=65_536)
+            while True:
+                validate_operation_timeout(remaining_timeout())
+                chunk = await anext(chunks, None)
+                if chunk is None:
+                    return buffer.finish()
+                if not buffer.add(chunk):
+                    return None
 
 
 def _gmail_error_reasons(body: bytes) -> frozenset[str]:
@@ -1220,41 +1270,19 @@ class GmailGateway:
         request = self.service.users().messages().get(
             userId="me", id=message_id, format="raw", fields="id,labelIds,raw",
         )
-        timeout = validate_operation_timeout(remaining_timeout())
+        deadline = monotonic() + validate_operation_timeout(remaining_timeout())
+        transport = _GmailRawTransport(deadline)
+        headers = {"accept-encoding": "gzip, deflate, identity"}
         try:
-            with (
-                # A 401 must close this stream. Google Auth's post-401 refresh
-                # recursively sends another request before returning the response.
-                _GmailRawSession(self._credentials, max_refresh_attempts=0) as session,
-                session.get(
-                    request.uri,
-                    stream=True,
-                    allow_redirects=False,
-                    timeout=timeout,
-                    max_allowed_time=timeout,
-                ) as response,
-            ):
-                if response.status_code == 401:
-                    raise GmailAuthorizationRejected("Gmail rejected the configured authorization")
-                if response.status_code in {404, 410}:
-                    raise MessageUnavailable("Gmail raw message is unavailable")
-                if response.status_code != 200:
-                    raise GmailError("Gmail raw message request failed")
-                remaining = validate_operation_timeout(remaining_timeout())
-                with _gmail_raw_read_budget(response.raw, monotonic() + min(timeout, remaining)):
-                    body = _bounded_gmail_response_body(
-                        response,
-                        max_body_bytes=_MAX_LEAD_RAW_JSON_BYTES,
-                        max_wire_bytes=_MAX_LEAD_RAW_WIRE_BYTES,
-                        remaining_timeout=remaining_timeout,
-                    )
+            self._credentials.before_request(transport, "GET", request.uri, headers)
+            body = asyncio.run(transport.read(request.uri, headers, remaining_timeout))
         except RefreshError as exc:
             if _classify_refresh_error(exc) == "rejected":
                 raise GmailAuthorizationRejected(
                     "Gmail rejected the configured authorization"
                 ) from None
             raise GmailError("Gmail authorization refresh failed; retry") from None
-        except (OSError, TransportError, _GmailResponseReadUnavailable):
+        except (OSError, TransportError, httpx.HTTPError):
             raise GmailError("Gmail raw message fetch timed out or failed") from None
         if body is None:
             raise GmailRawMessageInvalid

@@ -6,18 +6,16 @@ import io
 import json
 import socket
 import ssl
-from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import BaseRequestHandler, ThreadingTCPServer
 from threading import Event, Thread
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from confinement_reachability_fixture import localhost_certificate
 from google.auth.exceptions import TransportError
 from google.oauth2.credentials import Credentials
-from requests import Response
-from requests.adapters import HTTPAdapter
-from urllib3.exceptions import ProtocolError
 
 from eom_email_watcher import gmail
 from eom_email_watcher.mailbox import INBOX_LOCATION, MailboxMessageOutsideScope
@@ -56,6 +54,7 @@ class _Wire(io.BytesIO):
         self.requests.append(size)
         return super().read1(size)
 
+
 class _Response:
     def __init__(self, body, *, headers=None, status=200):
         self.raw = _Wire(body)
@@ -63,42 +62,39 @@ class _Response:
         self.status_code = status
         self.closed = False
 
-    def __enter__(self):
+    async def __aenter__(self):
         return self
 
-    def __exit__(self, *args):
+    async def __aexit__(self, *args):
         self.closed = True
+
+    async def aiter_raw(self, chunk_size):
+        while chunk := self.raw.read1(chunk_size, decode_content=False):
+            yield chunk
 
 
 @pytest.fixture
 def capture(monkeypatch):
     request = _RequestBuilder()
-    credentials = object()
+    credentials = Credentials(token="synthetic-token")
     gateway = gmail.GmailGateway(request, IDENTITY, credentials)
     calls = []
-    # This in-memory wire never blocks. The loopback TLS cases exercise the
-    # installed Requests/urllib3 response and its actual socket binding.
-    monkeypatch.setattr(gmail, "_gmail_raw_read_budget", lambda *_: nullcontext(), raising=False)
 
     def read(response, **changes):
         class Session:
-            def __init__(self, actual, *, max_refresh_attempts):
-                assert actual is credentials
-                assert max_refresh_attempts == 0
-
-            def __enter__(self):
+            async def __aenter__(self):
                 return self
 
-            def __exit__(self, *args):
+            async def __aexit__(self, *args):
                 pass
 
-            def get(self, uri, **kwargs):
-                calls.append((uri, kwargs))
+            def stream(self, method, uri, **kwargs):
+                calls.append((method, uri, kwargs))
                 if isinstance(response, Exception):
                     raise response
                 return response
 
-        monkeypatch.setattr(gmail, "_GmailRawSession", Session)
+        monkeypatch.setattr(gmail, "_new_gmail_raw_client", Session)
         return gateway.lead_raw_message(
             SOURCE_ID,
             **(
@@ -130,9 +126,11 @@ def test_raw_capture_preserves_exact_bytes_and_provider_scope(capture, encoding)
     assert requests == [
         {"userId": "me", "id": SOURCE_ID, "format": "raw", "fields": "id,labelIds,raw"}
     ]
-    assert calls == [
-        (URI, {"stream": True, "allow_redirects": False, "timeout": 5.0, "max_allowed_time": 5.0})
-    ]
+    (method, uri, options), = calls
+    assert (method, uri) == ("GET", URI)
+    assert options["headers"]["authorization"] == "Bearer synthetic-token"
+    assert options["headers"]["accept-encoding"] == "gzip, deflate, identity"
+    assert options["follow_redirects"] is False
     assert response.closed and max(response.raw.requests) <= 65_536
 
 
@@ -388,28 +386,26 @@ def test_raw_capture_does_not_buffer_or_retry_an_error_body(monkeypatch, status,
     gateway = gmail.GmailGateway(outgoing, IDENTITY, credentials)
     calls = []
 
-    class UnreadableRedirect:
-        def read(self, amount):
-            pytest.fail("requests buffered the error body before RAW checks")
+    class UnreadableBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("the HTTP adapter read the rejected body")
+            yield b""
 
-        def close(self):
-            pass
-
-    def redirect(self, request, **kwargs):
-        calls.append(request.url)
-        response = Response()
-        response.status_code = status
-        response.headers["Location"] = "https://gmail.googleapis.com/redirect"
-        response.url = request.url
-        response.request = request
-        response.raw = UnreadableRedirect()
-        return response
+    def reject(request):
+        calls.append(str(request.url))
+        return httpx.Response(
+            status, headers={"Location": "https://gmail.googleapis.com/redirect"},
+            stream=UnreadableBody(),
+        )
 
     def unexpected_refresh(*args, **kwargs):
-        pytest.fail("google-auth retried authentication inside the raw stream")
+        pytest.fail("google-auth retried authentication after the RAW response")
 
-    monkeypatch.setattr(HTTPAdapter, "send", redirect)
+    monkeypatch.setattr(gmail, "_new_gmail_raw_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(reject),
+    ))
     monkeypatch.setattr(credentials, "refresh", unexpected_refresh)
+
     with pytest.raises(error) as caught:
         gateway.lead_raw_message(
             SOURCE_ID,
@@ -421,7 +417,7 @@ def test_raw_capture_does_not_buffer_or_retry_an_error_body(monkeypatch, status,
     assert calls == [URI]
 
 
-@pytest.mark.parametrize("error", [OSError, ProtocolError])
+@pytest.mark.parametrize("error", [OSError, httpx.RemoteProtocolError])
 def test_raw_capture_masks_incomplete_wire_reads(capture, monkeypatch, error):
     read, _, _ = capture
     response = _Response(_body())
@@ -441,7 +437,7 @@ def test_raw_capture_masks_transport_failure(capture):
         read(TransportError("private transport error"))
 
 
-@pytest.mark.parametrize("failure_check", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("failure_check", [1, 2, 3, 4])
 def test_raw_capture_rechecks_deadline_across_reads(capture, failure_check):
     read, _, calls = capture
     response = _Response(_body())
@@ -462,68 +458,74 @@ def test_raw_capture_rechecks_deadline_across_reads(capture, failure_check):
     assert checks == failure_check
     assert len(calls) == int(failure_check > 1)
     assert response.closed == (failure_check > 1)
-    assert len(response.raw.requests) == max(failure_check - 3, 0)
+    assert len(response.raw.requests) == max(failure_check - 2, 0)
 
 
-def test_raw_budget_sets_read_timeout_before_each_socket_receive(monkeypatch):
-    client, peer = socket.socketpair()
-    with client, peer, client.makefile("rb") as stream:
-        reply = SimpleNamespace(closed=False, _original_response=SimpleNamespace(fp=stream))
-        original = stream.raw.readinto
-        times = iter((7.0, 9.0, 10.0))
-        monkeypatch.setattr(gmail, "monotonic", lambda: next(times), raising=False)
-        peer.sendall(b"abc")
-        with gmail._gmail_raw_read_budget(reply, 10.0):
-            assert stream.read1(1) == b"a"
-            assert client.gettimeout() == 3.0
-            assert stream.read1(1) == b"b"
-            assert client.gettimeout() == 1.0
-            with pytest.raises(TimeoutError):
-                stream.read1(1)
-        assert stream.raw.readinto == original
-        assert stream.read1(1) == b"c"
+def test_raw_capture_keeps_google_auth_refresh(monkeypatch):
+    credentials = Credentials(
+        token=None, refresh_token="synthetic-refresh", token_uri="https://token.example.test/",
+        client_id="synthetic-id", client_secret="synthetic-secret",
+    )
+    gateway = gmail.GmailGateway(_RequestBuilder(), IDENTITY, credentials)
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, str(request.url)))
+        if request.method == "POST":
+            return httpx.Response(200, json={"access_token": "renewed-token", "expires_in": 3600})
+        assert request.headers["Authorization"] == "Bearer renewed-token"
+        return httpx.Response(200, stream=FixtureBody())
+
+    class FixtureBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _body()
+
+    monkeypatch.setattr(gmail, "_new_gmail_raw_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(respond),
+    ))
+    result = gateway.lead_raw_message(
+        SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE, remaining_timeout=lambda: 5.0,
+    )
+    assert result.raw == RAW
+    assert calls == [("POST", "https://token.example.test/"), ("GET", URI)]
 
 
-def test_raw_budget_refuses_an_open_response_without_a_socket():
-    reply = SimpleNamespace(closed=False, _original_response=None)
-    with pytest.raises(gmail._GmailResponseReadUnavailable), gmail._gmail_raw_read_budget(reply, 1):
-        pytest.fail("an unbounded open response reached the RAW reader")
+def test_raw_capture_refuses_network_after_auth_uses_capture_budget(monkeypatch):
+    credentials = Credentials(token="synthetic-token")
+    gateway = gmail.GmailGateway(_RequestBuilder(), IDENTITY, credentials)
+    times = iter((20.0, 21.0))
+    monkeypatch.setattr(gmail, "monotonic", lambda: next(times))
+
+    def forbid_client():
+        pytest.fail("capture opened a client after its original deadline")
+
+    monkeypatch.setattr(gmail, "_new_gmail_raw_client", forbid_client)
+    with pytest.raises(gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"):
+        gateway.lead_raw_message(
+            SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE, remaining_timeout=lambda: 1.0,
+        )
 
 
-def test_raw_budget_covers_multiple_receives_in_one_buffered_read(monkeypatch):
-    client, peer = socket.socketpair()
-    with client, peer, client.makefile("rb") as stream:
-        client.settimeout(0.5)
-        reply = SimpleNamespace(closed=False, _original_response=SimpleNamespace(fp=stream))
-        times = iter((9.0, 10.0))
-        monkeypatch.setattr(gmail, "monotonic", lambda: next(times))
-        peer.sendall(b"partial line")
-        with (
-            gmail._gmail_raw_read_budget(reply, 10.0),
-            pytest.raises(TimeoutError, match="Gmail RAW body deadline expired"),
-        ):
-            stream.readline()
+@pytest.fixture
+def loopback_tls(tmp_path, monkeypatch):
+    cert, key = localhost_certificate(tmp_path)
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(cert, key)
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(cert))
+    resolve = socket.getaddrinfo
 
+    def resolve_loopback(host, *args, **kwargs):
+        assert host in {"localhost", b"localhost"}
+        return resolve("127.0.0.1", *args, **kwargs)
 
-def test_raw_body_budget_cannot_extend_original_request_limit(capture, monkeypatch):
-    read, _, _ = capture
-    deadlines = []
-
-    def budget(raw, deadline):
-        deadlines.append(deadline)
-        return nullcontext()
-
-    monkeypatch.setattr(gmail, "_gmail_raw_read_budget", budget)
-    monkeypatch.setattr(gmail, "monotonic", lambda: 20.0)
-    remaining = iter((1.0, 5.0, 4.0, 3.0, 2.0))
-    assert read(_Response(_body()), remaining_timeout=lambda: next(remaining)).raw == RAW
-    assert deadlines == [21.0]
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
+    return server_tls
 
 
 @pytest.mark.parametrize("framing", ["content-length", "close-delimited"])
 @pytest.mark.parametrize("slow", [False, True], ids=["complete", "slow"])
-def test_raw_capture_bounds_a_blocking_tls_body_read(tmp_path, monkeypatch, framing, slow):
-    headers_ready = Event()
+def test_raw_capture_bounds_a_blocking_tls_body_read(loopback_tls, framing, slow):
     release_tail = Event()
     tail_started = Event()
     body = _body()
@@ -540,7 +542,6 @@ def test_raw_capture_bounds_a_blocking_tls_body_read(tmp_path, monkeypatch, fram
                 self.send_header("Content-Length", str(len(body)))
             else:
                 self.send_header("Connection", "close")
-            headers_ready.set()
             self.end_headers()
             self.wfile.write(body[:1])
             # The wait has a fallback so the pre-fix reader returns and fails the test.
@@ -549,14 +550,9 @@ def test_raw_capture_bounds_a_blocking_tls_body_read(tmp_path, monkeypatch, fram
             tail_started.set()
             self.wfile.write(body[1:])
 
-    cert, key = localhost_certificate(tmp_path)
-    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server_tls.load_cert_chain(cert, key)
-    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
-    monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(cert))
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.socket = server_tls.wrap_socket(server.socket, server_side=True)
+        server.socket = loopback_tls.wrap_socket(server.socket, server_side=True)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         worker.start()
         gateway = gmail.GmailGateway(
@@ -570,7 +566,7 @@ def test_raw_capture_bounds_a_blocking_tls_body_read(tmp_path, monkeypatch, fram
                 SOURCE_ID,
                 mailbox_identity_key=IDENTITY,
                 scope=SCOPE,
-                remaining_timeout=lambda: 0.25 if headers_ready.is_set() else 5.0,
+                remaining_timeout=lambda: 0.7,
             )
 
         try:
@@ -585,5 +581,150 @@ def test_raw_capture_bounds_a_blocking_tls_body_read(tmp_path, monkeypatch, fram
                 assert tail_started.is_set()
         finally:
             release_tail.set()
+            server.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("slow", [False, True], ids=["complete", "trickled"])
+def test_raw_capture_bounds_trickled_tls_headers(loopback_tls, slow):
+    started = Event()
+    headers_finished = Event()
+    released = Event()
+    body = _body()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            started.set()
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                for index in range(5):
+                    if slow and released.wait(0.12):
+                        return
+                    self.wfile.write(f"X-Fixture-{index}: part\r\n".encode())
+                headers_finished.set()
+                self.wfile.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            except OSError:
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = loopback_tls.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        gateway = gmail.GmailGateway(
+            _RequestBuilder(f"https://localhost:{server.server_port}/raw"),
+            IDENTITY,
+            Credentials(token="synthetic-token"),
+        )
+
+        def capture_local():
+            return gateway.lead_raw_message(
+                SOURCE_ID,
+                mailbox_identity_key=IDENTITY,
+                scope=SCOPE,
+                remaining_timeout=lambda: 0.35,
+            )
+
+        try:
+            if slow:
+                with pytest.raises(
+                    gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"
+                ):
+                    capture_local()
+                assert started.is_set()
+                assert not headers_finished.is_set(), "capture waited past the header deadline"
+            else:
+                assert capture_local().raw == RAW
+        finally:
+            released.set()
+            server.shutdown()
+            worker.join()
+
+
+def test_raw_capture_bounds_a_stalled_tls_handshake(loopback_tls):
+    client_hello = Event()
+    peer_resumed = Event()
+    released = Event()
+
+    class Handler(BaseRequestHandler):
+        def handle(self):
+            if self.request.recv(4096):
+                client_hello.set()
+            if not released.wait(2):
+                peer_resumed.set()
+
+    with ThreadingTCPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        gateway = gmail.GmailGateway(
+            _RequestBuilder(f"https://localhost:{server.server_address[1]}/raw"),
+            IDENTITY,
+            Credentials(token="synthetic-token"),
+        )
+        try:
+            with pytest.raises(
+                gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"
+            ):
+                gateway.lead_raw_message(
+                    SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE,
+                    remaining_timeout=lambda: 0.35,
+                )
+            assert client_hello.is_set()
+            assert not peer_resumed.is_set()
+        finally:
+            released.set()
+            server.shutdown()
+            worker.join()
+
+
+def test_raw_capture_keeps_one_deadline_between_headers_and_body(loopback_tls):
+    started_body = Event()
+    tail_started = Event()
+    released = Event()
+    body = _body()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            try:
+                if released.wait(0.55):
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:1])
+                started_body.set()
+                if released.wait(0.55):
+                    return
+                tail_started.set()
+                self.wfile.write(body[1:])
+            except OSError:
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = loopback_tls.wrap_socket(server.socket, server_side=True)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        gateway = gmail.GmailGateway(
+            _RequestBuilder(f"https://localhost:{server.server_port}/raw"),
+            IDENTITY,
+            Credentials(token="synthetic-token"),
+        )
+        try:
+            with pytest.raises(
+                gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"
+            ):
+                gateway.lead_raw_message(
+                    SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE,
+                    remaining_timeout=lambda: 0.9,
+                )
+            assert started_body.is_set()
+            assert not tail_started.is_set()
+        finally:
+            released.set()
             server.shutdown()
             worker.join()
