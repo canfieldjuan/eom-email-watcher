@@ -15,6 +15,10 @@ from pathlib import Path
 from connect_automate.entitlement import APPROVED_RELEASE_AUTHORITIES
 
 from eom_email_watcher.deployment import _unit_payloads
+from eom_email_watcher.windows_engine_payload import (
+    RUNTIME_DIRECTORY,
+    verify_packaged_runtime,
+)
 
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 PROJECT_DIRECTORY = SCRIPT_DIRECTORY.parent
@@ -242,6 +246,31 @@ def _publish_sidecar(source: Path, destination: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def publish_windows_sidecar(source: Path, destination: Path) -> None:
+    """Publish an executable and the verified runtime that belongs beside it."""
+    runtime = destination.with_name(RUNTIME_DIRECTORY)
+    verify_packaged_runtime(source)
+    with tempfile.TemporaryDirectory(prefix=".engine-publish-", dir=destination.parent) as stage:
+        staging = Path(stage)
+        staged_exe = staging / destination.name
+        staged_runtime = staging / RUNTIME_DIRECTORY
+        shutil.copy2(source, staged_exe)
+        shutil.copytree(source.with_name(RUNTIME_DIRECTORY), staged_runtime)
+        verify_packaged_runtime(staged_exe)
+        prior_runtime = staging / "previous-runtime"
+        if runtime.exists():
+            runtime.rename(prior_runtime)
+        try:
+            staged_runtime.rename(runtime)
+            os.replace(staged_exe, destination)
+        except OSError:
+            if runtime.exists():
+                runtime.rename(staged_runtime)
+            if prior_runtime.exists():
+                prior_runtime.rename(runtime)
+            raise
+
+
 def build_sidecar() -> Path:
     profile = determine_build_profile()
     oauth_source_value = os.environ.get("EOM_EMAIL_WATCHER_GOOGLE_OAUTH_CLIENT_FILE")
@@ -295,37 +324,28 @@ def _package_sidecar(
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
+    windows = _target_family(target_triple) == "windows"
     pyinstaller_arguments = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--clean",
         "--noconfirm",
-        "--onefile",
-        "--name",
-        ENGINE_NAME,
         "--distpath",
         str(build_directory / "dist"),
         "--workpath",
         str(build_directory / "work"),
-        "--specpath",
-        str(build_directory / "spec"),
-        "--collect-all",
-        "tzdata",
-        "--collect-data",
-        "connect_automate",
     ]
 
     with ExitStack() as stack:
+        data: list[tuple[str, str]] = []
         for unit in _unit_payloads():
             staged_unit = stack.enter_context(
                 _staged_build_bytes(
                     unit.content, unit.name, "deployment-unit.", build_directory=build_directory,
                 )
             )
-            pyinstaller_arguments.extend(
-                ["--add-data", f"{staged_unit}{os.pathsep}eom_email_watcher_data/systemd"]
-            )
+            data.append((str(staged_unit), "eom_email_watcher_data/systemd"))
         expected_mail_providers: list[str] = []
         if oauth_source_value:
             oauth_source = Path(oauth_source_value)
@@ -342,9 +362,7 @@ def _package_sidecar(
                 )
             )
             validate_oauth_client(staged_oauth)
-            pyinstaller_arguments.extend(
-                ["--add-data", f"{staged_oauth}{os.pathsep}eom_email_watcher_data"]
-            )
+            data.append((str(staged_oauth), "eom_email_watcher_data"))
             expected_mail_providers.append("gmail")
 
         if microsoft_source_value:
@@ -362,9 +380,7 @@ def _package_sidecar(
                 )
             )
             validate_microsoft_oauth_client(staged_microsoft)
-            pyinstaller_arguments.extend(
-                ["--add-data", f"{staged_microsoft}{os.pathsep}eom_email_watcher_data"]
-            )
+            data.append((str(staged_microsoft), "eom_email_watcher_data"))
             expected_mail_providers.append("microsoft365")
 
         if keyring_content is not None:
@@ -376,11 +392,28 @@ def _package_sidecar(
                     build_directory=build_directory,
                 )
             )
-            pyinstaller_arguments.extend(
-                ["--add-data", f"{staged_keyring}{os.pathsep}connect_automate_data"]
-            )
+            data.append((str(staged_keyring), "connect_automate_data"))
 
-        pyinstaller_arguments.append(str(PROJECT_DIRECTORY / "packaging" / "engine_entry.py"))
+        entrypoint = PROJECT_DIRECTORY / "packaging" / "engine_entry.py"
+        if windows:
+            spec = build_directory / "spec" / "windows_engine.spec"
+            shutil.copy2(PROJECT_DIRECTORY / "packaging" / spec.name, spec)
+            inputs = stack.enter_context(_staged_build_bytes(
+                json.dumps({
+                    "entrypoint": str(entrypoint), "name": ENGINE_NAME, "data": data,
+                }).encode("utf-8"),
+                "inputs.json", "windows-engine-inputs.", build_directory=build_directory,
+            ))
+            pyinstaller_arguments.extend([str(spec), "--", str(inputs)])
+        else:
+            pyinstaller_arguments.extend([
+                "--onefile", "--name", ENGINE_NAME,
+                "--specpath", str(build_directory / "spec"),
+                "--collect-all", "tzdata", "--collect-data", "connect_automate",
+            ])
+            for source, directory in data:
+                pyinstaller_arguments.extend(["--add-data", f"{source}{os.pathsep}{directory}"])
+            pyinstaller_arguments.append(str(entrypoint))
         build_environment = os.environ.copy()
         build_environment["PYINSTALLER_CONFIG_DIR"] = str(build_directory / "cache")
         subprocess.run(
@@ -391,14 +424,21 @@ def _package_sidecar(
         )
 
     built_path = build_directory / "dist" / f"{ENGINE_NAME}{suffix}"
-    _publish_sidecar(built_path, output_path)
+    if windows:
+        publish_windows_sidecar(built_path.parent / ENGINE_NAME / built_path.name, output_path)
+    else:
+        _publish_sidecar(built_path, output_path)
     smoke_arguments = [
         sys.executable,
         str(SCRIPT_DIRECTORY / "smoke_packaged_engine.py"),
         str(output_path),
+    ]
+    if windows:
+        smoke_arguments.append("--require-windows-runtime")
+    smoke_arguments.extend([
         "--expected-entitlement-state",
         "missing" if keyring_content is not None else "authority_unavailable",
-    ]
+    ])
     for provider in expected_mail_providers:
         smoke_arguments.extend(["--expected-mail-provider", provider])
     if catalog_entitlement is not None:

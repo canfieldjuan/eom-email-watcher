@@ -21,6 +21,7 @@ EXPECTED_MAIL_PROVIDERS = ("gmail", "microsoft365")
 PUBLIC_FAILURE_CODES = frozenset(
     {
         "configuration_error",
+        "connect_queue_unavailable",
         "conflict",
         "internal_error",
         "invalid_request",
@@ -36,12 +37,22 @@ class PackagedEngineSmokeError(RuntimeError):
     pass
 
 
-def verify_bundled_connect_data(binary: Path) -> None:
-    """Check every SDK resource against the pinned distribution, even unlicensed."""
+class PackagedEngineRequestError(PackagedEngineSmokeError):
+    def __init__(self, operation: str, returncode: int, public_code: str | None) -> None:
+        self.public_code = public_code
+        detail = f"engine code {public_code}" if public_code else "diagnostic omitted"
+        super().__init__(f"Packaged engine {operation} exited {returncode}: {detail}")
+
+
+def verify_bundled_connect_data(binary: Path, *, require_windows_runtime: bool = False) -> None:
+    """Check pinned SDK resources in the archive and its verified adjacent runtime."""
     from PyInstaller.utils.hooks import collect_data_files
     from windows_cutover_parity import sidecar_manifest
 
-    manifest = sidecar_manifest(binary)
+    try:
+        manifest = sidecar_manifest(binary, require_windows_runtime=require_windows_runtime)
+    except (OSError, ValueError) as exc:
+        raise PackagedEngineSmokeError("Packaged engine payload verification failed") from exc
     resources = collect_data_files("connect_automate")
     if not resources:
         raise PackagedEngineSmokeError("Pinned Connect SDK has no runtime data to verify")
@@ -100,10 +111,8 @@ def _request(
         timeout=ENGINE_TIMEOUT_SECONDS,
     )
     if result.returncode != 0:
-        failure_code = _public_failure_code(result.stdout, operation)
-        detail = f"engine code {failure_code}" if failure_code else "diagnostic omitted"
-        raise PackagedEngineSmokeError(
-            f"Packaged engine {operation} exited {result.returncode}: {detail}"
+        raise PackagedEngineRequestError(
+            operation, result.returncode, _public_failure_code(result.stdout, operation),
         )
     try:
         response = json.loads(result.stdout)
@@ -171,6 +180,8 @@ def smoke_packaged_engine(
     expected_entitlement_state: str,
     expected_mail_providers: tuple[str, ...] = (),
     catalog_entitlement: Path | None = None,
+    *,
+    require_windows_runtime: bool = False,
 ) -> None:
     if not binary.is_file():
         raise PackagedEngineSmokeError("Packaged engine is not a regular file")
@@ -182,7 +193,17 @@ def smoke_packaged_engine(
     with tempfile.TemporaryDirectory(prefix="eom-mail-engine-smoke-") as temporary_value:
         temporary = Path(temporary_value)
         isolated_binary = temporary / binary.name
-        shutil.copy2(binary, isolated_binary)
+        if require_windows_runtime:
+            from build_desktop_sidecar import publish_windows_sidecar
+
+            try:
+                publish_windows_sidecar(binary, isolated_binary)
+            except (OSError, ValueError) as exc:
+                raise PackagedEngineSmokeError(
+                    "Packaged engine Windows runtime staging failed"
+                ) from exc
+        else:
+            shutil.copy2(binary, isolated_binary)
         if os.name != "nt":
             isolated_binary.chmod(0o755)
 
@@ -342,6 +363,10 @@ def main() -> None:
         help="Signed qualification licence for isolated native catalog acceptance.",
     )
     parser.add_argument(
+        "--require-windows-runtime", action="store_true",
+        help="Verify the Windows one-folder layout and receipt-bound adjacent runtime.",
+    )
+    parser.add_argument(
         "--expected-entitlement-state",
         required=True,
         choices=EXPECTED_ENTITLEMENT_STATES,
@@ -356,12 +381,15 @@ def main() -> None:
     )
     args = parser.parse_args()
     try:
-        verify_bundled_connect_data(args.engine_binary.resolve())
+        verify_bundled_connect_data(
+            args.engine_binary.resolve(), require_windows_runtime=args.require_windows_runtime,
+        )
         smoke_packaged_engine(
             args.engine_binary.resolve(),
             args.expected_entitlement_state,
             tuple(args.expected_mail_provider),
             args.catalog_entitlement,
+            require_windows_runtime=args.require_windows_runtime,
         )
     except PackagedEngineSmokeError as exc:
         print(str(exc), file=sys.stderr)

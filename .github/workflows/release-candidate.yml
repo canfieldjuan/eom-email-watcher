@@ -186,13 +186,14 @@ jobs:
         run: >-
           cargo test --release --manifest-path desktop/src-tauri/Cargo.toml
           engine::tests::windows_job_ -- --test-threads=1
-      - name: Re-run packaged engine acceptance smoke
+      - name: Smoke-test the Windows engine with its adjacent runtime
         shell: pwsh
         run: |
           $triple = (rustc --print host-tuple).Trim()
           $arguments = @(
             "scripts/smoke_packaged_engine.py",
             "desktop/src-tauri/binaries/eom-mail-engine-$triple.exe",
+            "--require-windows-runtime",
             "--expected-entitlement-state",
             "missing"
           )

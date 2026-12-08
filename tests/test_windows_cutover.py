@@ -17,6 +17,111 @@ from eom_email_watcher import windows_cutover
 from eom_email_watcher.source_locks import SOURCE_LOCK_PROTOCOL, SourceProtocolUnavailable
 
 
+@pytest.mark.parametrize(
+    "fault", ["none", "marker", "unexpected", "intact-refusal", "intact-unqualified"],
+)
+def test_runtime_admission_records_damaged_arms_and_qualifies_intact(tmp_path, monkeypatch, fault):
+    import sqlite3
+    import subprocess
+    from contextlib import contextmanager
+
+    import prove_windows_cutover as proof
+    from smoke_packaged_engine import PackagedEngineSmokeError
+    from test_engine_api import write_config
+
+    from eom_email_watcher import engine_api, source_locks, windows_engine_payload
+    from eom_email_watcher.db import Store
+
+    config = tmp_path / "config.toml"
+    write_config(config, include_senders=False)
+    database = tmp_path / "watcher.sqlite3"
+    Store(database).initialize()
+    with sqlite3.connect(database) as db:
+        db.execute("DELETE FROM maintenance_state WHERE key='source_lock_protocol'")
+
+    engine = tmp_path / "engine.exe"
+    image = b"public fixture engine"
+    engine.write_bytes(image)
+    runtime = engine.with_name(windows_engine_payload.RUNTIME_DIRECTORY)
+    victim = runtime / "tzdata" / "zoneinfo" / "Antarctica" / "Troll"
+    victim.parent.mkdir(parents=True)
+    original = b"public fixture timezone"
+    victim.write_bytes(original)
+    extra = runtime / "ew-cutover-proof-extra.bin"
+    inventory = windows_engine_payload.collect_runtime(runtime).model_dump_json().encode()
+
+    def embedded_inventory(content):
+        assert content == image
+        return inventory
+
+    @contextmanager
+    def installed_admission():
+        if fault != "marker":
+            try:
+                windows_engine_payload.verify_packaged_runtime(engine)
+            except (OSError, ValueError) as exc:
+                raise SourceProtocolUnavailable("fixture runtime differs") from exc
+            if fault == "intact-unqualified":
+                raise SourceProtocolUnavailable("public intact runtime deferral")
+        yield
+
+    runtime_from_config = engine_api.runtime_from_config
+
+    def open_runtime(config, **kwargs):
+        result = runtime_from_config(config, **kwargs)
+        if fault == "unexpected" and not victim.exists():
+            raise RuntimeError("public unexpected failure")
+        if extra.exists():
+            raise SourceProtocolUnavailable("public refusal")
+        if fault == "intact-refusal" and proof._source_marker(database) == SOURCE_LOCK_PROTOCOL:
+            raise SourceProtocolUnavailable("public intact runtime refusal")
+        return result
+
+    requests = []
+
+    def packaged_engine(command, *, input, **kwargs):
+        assert command == [str(engine)]
+        request = json.loads(input)
+        assert request["config_path"] == str(config)
+        requests.append(request)
+        response = engine_api._response(request)
+        return subprocess.CompletedProcess(
+            command, 0 if response["ok"] else 2, json.dumps(response), "",
+        )
+
+    monkeypatch.setattr(windows_engine_payload, "embedded_inventory", embedded_inventory)
+    monkeypatch.setattr(source_locks, "_cutover_admission", installed_admission)
+    monkeypatch.setattr(engine_api, "runtime_from_config", open_runtime)
+    monkeypatch.setattr(subprocess, "run", packaged_engine)
+
+    if fault == "marker":
+        with pytest.raises(AssertionError, match="Damaged runtime qualified: missing"):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    elif fault == "intact-unqualified":
+        with pytest.raises(AssertionError, match="Intact runtime did not qualify"):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    elif fault in {"unexpected", "intact-refusal"}:
+        code = "runtime_error" if fault == "unexpected" else "connect_queue_unavailable"
+        with pytest.raises(PackagedEngineSmokeError, match=code):
+            proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+    else:
+        result = proof.prove_runtime_admission(engine, database, config, tmp_path, {})
+        damaged = result["damaged_runtime"]
+        assert {arm: row["outcome"] for arm, row in damaged.items()} == {
+            "missing": "success", "substituted": "success", "extra": "connect_queue_unavailable",
+        }
+        assert all(row["source_lock_protocol"] is None for row in damaged.values())
+        assert all(row["store_open_seconds"] >= 0 for row in damaged.values())
+        assert result["accepted_store_open_seconds"] >= 0
+        assert proof._source_marker(database) == SOURCE_LOCK_PROTOCOL
+        assert [request["operation"] for request in requests] == [
+            "config.admission.snapshot", "host.operation_lock",
+        ] * 4
+
+    assert victim.read_bytes() == original
+    assert not extra.exists()
+
+
 def _simulate_windows_storage(monkeypatch):
     from types import SimpleNamespace
 
@@ -702,12 +807,65 @@ def test_installer_catalog_follows_file_entries_including_new_programs():
 SectionEnd
 """
     macro = catalog_macro(template)
-    assert "${MAINBINARYSRCPATH}" in macro
+    assert 'EW-APP-IMAGE|${MAINBINARYNAME}.exe' in macro
     assert "{{#each resources}}" in macro and "{{this.[1]}}" in macro
     assert "{{#each binaries}}" in macro and "{{this}}" in macro
     assert "additional-shipped-helper.exe" in macro
     assert "uninstall.exe" in macro
     assert "eom-mail-engine.exe" not in macro
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native receipt-bound installer runtime cleanup")
+def test_native_postinstall_reconciles_only_prior_catalog_runtime_files(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    from eom_email_watcher.windows_engine_payload import RUNTIME_DIRECTORY
+
+    root = tmp_path / "installed"
+    runtime = root / RUNTIME_DIRECTORY
+    (runtime / "old").mkdir(parents=True)
+    engine = root / "eom-mail-engine.exe"
+    engine.write_bytes(b"synthetic engine")
+    current_file = runtime / "current.dll"
+    current_file.write_bytes(b"current runtime")
+    retired = runtime / "old" / "retired.dll"
+    retired.write_bytes(b"retained installer-owned file")
+    unrelated = runtime / "unrelated.txt"
+    unrelated.write_bytes(b"outside the installer catalog")
+
+    def catalog(path, files):
+        path.write_text(
+            "\n".join(["EW-PACKAGE-FILES-V1", engine.name, *files]),
+            encoding="utf-16",
+        )
+
+    installed = root / "windows-package-files-v1.txt"
+    catalog(installed, [str(retired.relative_to(root)), str(current_file.relative_to(root))])
+    receipt = root / windows_cutover.RECEIPT_NAME
+    receipt.write_text(json.dumps({
+        "version": 1,
+        "protocol": SOURCE_LOCK_PROTOCOL,
+        "engine_sha256": hashlib.sha256(engine.read_bytes()).hexdigest(),
+        "program_catalog_sha256": hashlib.sha256(installed.read_bytes()).hexdigest(),
+    }), encoding="utf-8")
+    current = tmp_path / "incoming.txt"
+    catalog(current, [str(current_file.relative_to(root))])
+    script = Path(__file__).resolve().parents[1] / "desktop/src-tauri/windows/cutover.ps1"
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+         "-Phase", "Post", "-InstallRoot", str(root), "-ProgramCatalog", str(current)],
+        env=powershell_environment(dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path))),
+        capture_output=True, text=True, timeout=40,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not retired.parent.exists()
+    assert current_file.read_bytes() == b"current runtime"
+    assert unrelated.read_bytes() == b"outside the installer catalog"
+    assert installed.read_bytes() == current.read_bytes()
+    assert json.loads(receipt.read_text(encoding="utf-8-sig"))["program_catalog_sha256"] == (
+        hashlib.sha256(current.read_bytes()).hexdigest()
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows path/catalog/task boundaries")
@@ -926,6 +1084,8 @@ def test_sidecar_parity_reads_real_archives_and_rejects_changed_module(tmp_path)
         return sidecar_manifest(path)
 
     release = archive("release", b"release authority", b"public module")
+    with pytest.raises(ValueError, match="Expected a Windows one-folder engine"):
+        sidecar_manifest(tmp_path / "release.pkg", require_windows_runtime=True)
     test = archive("qualification", b"test authority", b"public module")
     assert compare_manifests(release, test, {KEYRING}) == [KEYRING]
     changed = archive("changed", b"test authority", b"changed module")
@@ -1298,6 +1458,7 @@ def test_receipt_binds_exact_engine_and_protocol(tmp_path, monkeypatch, change):
     }
     record.update(change)
     monkeypatch.setattr(windows_cutover, "_read_receipt", lambda _: json.dumps(record).encode())
+    monkeypatch.setattr(windows_cutover, "_verify_running_payload", lambda *_: None)
     if change:
         with pytest.raises(SourceProtocolUnavailable, match="installer update"):
             windows_cutover.verify_installation()
@@ -1389,6 +1550,7 @@ def test_native_receipt_missing_oversized_malformed_and_valid(tmp_path, monkeypa
     binary = tmp_path / "engine.exe"
     binary.write_bytes(b"public-engine-fixture")
     monkeypatch.setattr(sys, "executable", str(binary))
+    monkeypatch.setattr(windows_cutover, "_verify_running_payload", lambda *_: None)
     receipt = tmp_path / windows_cutover.RECEIPT_NAME
     for value in (None, b"x" * 4097, b'{"version":'):
         if value is not None:
