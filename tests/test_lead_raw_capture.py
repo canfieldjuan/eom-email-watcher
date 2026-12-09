@@ -1,5 +1,6 @@
 """Offline wire fixtures for the V1d Gmail RAW capture boundary."""
 
+import asyncio
 import base64
 import gzip
 import io
@@ -8,12 +9,13 @@ import socket
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from socketserver import BaseRequestHandler, ThreadingTCPServer
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from confinement_reachability_fixture import localhost_certificate
+from google.auth import _exponential_backoff
 from google.auth.exceptions import TransportError
 from google.oauth2.credentials import Credentials
 
@@ -488,6 +490,154 @@ def test_raw_capture_keeps_google_auth_refresh(monkeypatch):
     )
     assert result.raw == RAW
     assert calls == [("POST", "https://token.example.test/"), ("GET", URI)]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "error"),
+    [
+        (503, "unavailable", gmail.GmailError),
+        (400, "temporarily_unavailable", gmail.GmailError),
+        (400, "invalid_grant", gmail.GmailAuthorizationRejected),
+    ],
+    ids=["retryable-status", "retryable-oauth-code", "permanent"],
+)
+def test_raw_capture_does_not_wait_for_google_auth_backoff(monkeypatch, status, code, error):
+    credentials = Credentials(
+        token=None, refresh_token="synthetic-refresh", token_uri="https://token.example.test/",
+        client_id="synthetic-id", client_secret="synthetic-secret",
+    )
+    gateway = gmail.GmailGateway(_RequestBuilder(), IDENTITY, credentials)
+    calls = []
+
+    def reject(request):
+        calls.append((request.method, str(request.url)))
+        return httpx.Response(status, json={"error": code})
+
+    def unexpected_sleep(_seconds):
+        pytest.fail("credential backoff waited outside the capture deadline")
+
+    monkeypatch.setattr(_exponential_backoff, "time", SimpleNamespace(sleep=unexpected_sleep))
+    monkeypatch.setattr(gmail, "_new_gmail_raw_client", lambda: httpx.AsyncClient(
+        transport=httpx.MockTransport(reject),
+    ))
+    with pytest.raises(error) as caught:
+        gateway.lead_raw_message(
+            SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE, remaining_timeout=lambda: 0.5,
+        )
+    assert type(caught.value) is error
+    assert calls == [("POST", "https://token.example.test/")]
+
+
+@pytest.mark.parametrize("phase", ["refresh", "raw"])
+def test_raw_capture_does_not_wait_for_stalled_dns(monkeypatch, phase):
+    started, finished, release = Event(), Event(), Event()
+    slots = BoundedSemaphore(1)
+    host = f"{phase}.example.test"
+    uri = f"https://{host}/"
+    credentials = Credentials(
+        token=None if phase == "refresh" else "synthetic-token",
+        refresh_token="synthetic-refresh", token_uri=uri,
+        client_id="synthetic-id", client_secret="synthetic-secret",
+    )
+    gateway = gmail.GmailGateway(_RequestBuilder(uri), IDENTITY, credentials)
+
+    def held_lookup(name, *_args, **_kwargs):
+        assert name in {host, host.encode()}
+        started.set()
+        release.wait(2)
+        finished.set()
+        raise socket.gaierror("synthetic lookup refusal")
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setattr(socket, "getaddrinfo", held_lookup)
+    monkeypatch.setattr(gmail, "_RAW_DNS_SLOTS", slots)
+    try:
+        with pytest.raises(
+            gmail.GmailError, match="^Gmail raw message fetch timed out or failed$"
+        ):
+            gateway.lead_raw_message(
+                SOURCE_ID, mailbox_identity_key=IDENTITY, scope=SCOPE,
+                remaining_timeout=lambda: 0.5,
+            )
+        assert started.is_set()
+        assert not finished.is_set(), "capture waited for the cancelled DNS worker"
+        assert not slots.acquire(blocking=False), "a cancelled capture freed a running DNS slot"
+    finally:
+        release.set()
+        if started.is_set():
+            assert finished.wait(2)
+
+
+def test_raw_capture_dns_refuses_saturation_and_can_retry(monkeypatch):
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(gmail, "_RAW_DNS_SLOTS", slots)
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+    calls = []
+
+    def lookup(host, port):
+        calls.append((host, port))
+        return addresses
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+
+    async def resolve():
+        return await asyncio.get_running_loop().getaddrinfo("fixture.example.test", 443)
+
+    with slots, pytest.raises(OSError, match="capture DNS is busy"):
+        asyncio.run(resolve(), loop_factory=gmail._gmail_raw_event_loop)
+    assert not calls
+    assert asyncio.run(resolve(), loop_factory=gmail._gmail_raw_event_loop) == addresses
+    assert calls == [("fixture.example.test", 443)]
+
+
+def test_raw_capture_dns_releases_slot_when_the_thread_cannot_start(monkeypatch):
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(gmail, "_RAW_DNS_SLOTS", slots)
+
+    def fail():
+        raise RuntimeError("synthetic thread capacity")
+
+    async def resolve():
+        return await asyncio.get_running_loop().getaddrinfo("fixture.example.test", 443)
+
+    monkeypatch.setattr(gmail, "Thread", lambda **_kwargs: SimpleNamespace(start=fail))
+    with pytest.raises(OSError, match="capture DNS could not start"):
+        asyncio.run(resolve(), loop_factory=gmail._gmail_raw_event_loop)
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+@pytest.mark.parametrize("loop_closed", [False, True], ids=["live-loop", "closed-loop"])
+def test_raw_capture_discards_late_dns_results(monkeypatch, loop_closed):
+    slots = BoundedSemaphore(1)
+    errors = []
+    workers = []
+
+    def defer_worker(*, target, **_kwargs):
+        return SimpleNamespace(start=lambda: workers.append(target))
+
+    monkeypatch.setattr(gmail, "_RAW_DNS_SLOTS", slots)
+    monkeypatch.setattr(gmail, "Thread", defer_worker)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [])
+
+    async def cancel_lookup():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, error: errors.append(error))
+        task = loop.create_task(loop.getaddrinfo("fixture.example.test", 443))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        if not loop_closed:
+            workers.pop()()
+            await asyncio.sleep(0)
+
+    asyncio.run(cancel_lookup(), loop_factory=gmail._gmail_raw_event_loop)
+    if loop_closed:
+        workers.pop()()
+    assert not errors
+    assert slots.acquire(blocking=False)
+    slots.release()
 
 
 def test_raw_capture_refuses_network_after_auth_uses_capture_budget(monkeypatch):

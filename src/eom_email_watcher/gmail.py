@@ -7,16 +7,18 @@ import hashlib
 import json
 import math
 import os
+import socket
 import ssl
 import sys
 import unicodedata
 import zlib
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import BoundedSemaphore, Thread
 from time import monotonic
 from typing import Annotated, Any, Literal
 
@@ -26,6 +28,7 @@ from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession, Request
+from google.oauth2 import _client as google_oauth_client
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp
 from google_auth_oauthlib.flow import InstalledAppFlow, WSGITimeoutError
@@ -78,6 +81,8 @@ MAX_LEAD_RAW_BYTES = 2_097_152
 _MAX_LEAD_RAW_BASE64 = ((MAX_LEAD_RAW_BYTES + 2) // 3) * 4
 _MAX_LEAD_RAW_JSON_BYTES = _MAX_LEAD_RAW_BASE64 + MAX_GMAIL_LABEL_CATALOG_BYTES
 _MAX_LEAD_RAW_WIRE_BYTES = _MAX_LEAD_RAW_BASE64 + MAX_GMAIL_LABEL_CATALOG_WIRE_BYTES
+# Timed-out captures may leave an OS lookup running. Bound the outstanding work.
+_RAW_DNS_SLOTS = BoundedSemaphore(8)
 MAX_GMAIL_RECOVERY_PAGE_IDS = 200
 MAX_GMAIL_PAGE_TOKEN_BYTES = 8_192
 GMAIL_LABELS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/labels"
@@ -476,6 +481,48 @@ def _new_gmail_raw_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=ssl.create_default_context(**location), timeout=None)
 
 
+def _gmail_raw_event_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+
+    async def getaddrinfo(*args: Any, **kwargs: Any) -> list[Any]:
+        slots = _RAW_DNS_SLOTS
+        if not slots.acquire(blocking=False):
+            raise OSError("Gmail capture DNS is busy")
+        resolved = loop.create_future()
+
+        def complete(addresses: list[Any], error: Exception | None) -> None:
+            if resolved.done():
+                return
+            if error is None:
+                resolved.set_result(addresses)
+            else:
+                resolved.set_exception(error)
+
+        def lookup() -> None:
+            addresses = []
+            error = None
+            try:
+                addresses = socket.getaddrinfo(*args, **kwargs)
+            except Exception as exc:
+                error = exc
+            finally:
+                slots.release()
+            # asyncio.run can close the capture loop before the OS resolver returns.
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(complete, addresses, error)
+
+        try:
+            Thread(target=lookup, name="gmail-raw-dns", daemon=True).start()
+        except RuntimeError as exc:
+            slots.release()
+            raise OSError("Gmail capture DNS could not start") from exc
+        return await resolved
+
+    # Only this loop owns these lookups, and its shutdown never joins the resolver.
+    loop.getaddrinfo = getaddrinfo
+    return loop
+
+
 @dataclass(frozen=True)
 class _GmailAuthResponse:
     status: int
@@ -512,9 +559,20 @@ class _GmailRawTransport:
                 reply = await client.request(
                     method, url, headers=headers, content=body, follow_redirects=True,
                 )
+                if reply.status_code != 200:
+                    try:
+                        data = json.loads(reply.content.decode("utf-8"))
+                    except ValueError:
+                        data = None
+                    # Keep the SDK's classification, but let the caller retry with a
+                    # new capture budget instead of entering its synchronous backoff.
+                    if google_oauth_client._can_retry(reply.status_code, data):
+                        raise RefreshError(
+                            "Gmail token endpoint temporarily unavailable", retryable=True,
+                        )
                 return _GmailAuthResponse(reply.status_code, reply.headers, reply.content)
 
-        return asyncio.run(refresh())
+        return asyncio.run(refresh(), loop_factory=_gmail_raw_event_loop)
 
     async def read(
         self, uri: str, headers: dict[str, str], remaining_timeout: Callable[[], float],
@@ -1275,7 +1333,10 @@ class GmailGateway:
         headers = {"accept-encoding": "gzip, deflate, identity"}
         try:
             self._credentials.before_request(transport, "GET", request.uri, headers)
-            body = asyncio.run(transport.read(request.uri, headers, remaining_timeout))
+            body = asyncio.run(
+                transport.read(request.uri, headers, remaining_timeout),
+                loop_factory=_gmail_raw_event_loop,
+            )
         except RefreshError as exc:
             if _classify_refresh_error(exc) == "rejected":
                 raise GmailAuthorizationRejected(
