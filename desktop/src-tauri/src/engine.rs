@@ -2391,6 +2391,24 @@ impl EngineRequestCommitRisk {
     }
 }
 
+#[cfg(windows)]
+fn startup_proof_mark(
+    request_id: u64,
+    operation: &str,
+    phase: &str,
+    pid: u32,
+    budget_ns: Option<u128>,
+) {
+    use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
+
+    let mut qpc = 0;
+    // SAFETY: qpc is writable for the duration of the Win32 call.
+    if unsafe { QueryPerformanceCounter(&mut qpc) } != 0 {
+        let budget_ns = budget_ns.unwrap_or(0);
+        eprintln!("startup proof: {request_id} {operation} {phase} {pid} {qpc} {budget_ns}");
+    }
+}
+
 impl Engine {
     pub fn for_app(app: &AppHandle) -> Result<Self, Box<dyn std::error::Error>> {
         let config_path = std::env::var_os("EOM_EMAIL_WATCHER_CONFIG")
@@ -3770,6 +3788,37 @@ impl Engine {
         timeout: Option<Duration>,
         commit_risk: EngineRequestCommitRisk,
     ) -> Result<T, EngineError> {
+        #[cfg(windows)]
+        let proof_operation = match operation {
+            "config.ntfy_disclosure.status"
+            | "config.admission.snapshot"
+            | "config.admission.compare"
+            | "host.operation_lock"
+            | "connect.queue.pump"
+            | "notifications.pending_under_host_lock"
+            | "notifications.count_under_host_lock"
+            | "mail.accounts.list"
+            | "watchlist.list"
+            | "inbox.conversations.query"
+            | "health.get"
+            | "watcher.check" => operation,
+            _ => "unlabelled",
+        };
+        #[cfg(windows)]
+        let proof_request = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+
+            static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+            std::env::var_os("EOM_EMAIL_WATCHER_PROOF_ADMISSION_TRACE")
+                .is_some()
+                .then(|| NEXT_REQUEST.fetch_add(1, Ordering::Relaxed))
+        };
+        #[cfg(windows)]
+        let mark = |phase, pid, budget_ns| {
+            if let Some(request) = proof_request {
+                startup_proof_mark(request, proof_operation, phase, pid, budget_ns);
+            }
+        };
         self.check_cancellation()?;
         Self::remaining_request_time(self.operation_deadline)?;
         let admission_binding = if operation_requires_admission_token(operation) {
@@ -3808,12 +3857,25 @@ impl Engine {
         command.envs(self.test_environment.iter().cloned());
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        mark("before_spawn", 0, None);
         let child = EngineChild::spawn(&mut command, &self.cancellations).map_err(|_| {
             EngineError::host(
                 "engine_unavailable",
                 "Watcher engine is unavailable; reinstall it or inspect desktop logs",
             )
         })?;
+        #[cfg(windows)]
+        let proof_pid = if proof_request.is_some() {
+            child
+                .control
+                .with_process(|process| Ok(process.process.id()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        #[cfg(windows)]
+        mark("spawned", proof_pid, None);
 
         let write_result = child
             .take_stdin()
@@ -3834,6 +3896,14 @@ impl Engine {
 
         let started = Instant::now();
         let deadline = self.request_deadline(timeout, started);
+        #[cfg(windows)]
+        mark(
+            "stdin_dispatched",
+            proof_pid,
+            deadline
+                .and_then(|deadline| deadline.checked_duration_since(started))
+                .map(|duration| duration.as_nanos()),
+        );
         let status = loop {
             if cancellation_requested(&self.cancellations) {
                 child.terminate();
@@ -3843,6 +3913,8 @@ impl Engine {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        #[cfg(windows)]
+                        mark("child_wait_timeout", proof_pid, None);
                         child.terminate();
                         return Err(commit_risk.map_post_dispatch(EngineError::host(
                             "engine_timeout",
@@ -3866,10 +3938,14 @@ impl Engine {
             .map_err(|error| {
                 let error = match error {
                     EngineOutputError::Cancelled => engine_cancelled(),
-                    EngineOutputError::TimedOut => EngineError::host(
-                        "engine_timeout",
-                        "Watcher engine did not respond before its timeout",
-                    ),
+                    EngineOutputError::TimedOut => {
+                        #[cfg(windows)]
+                        mark("collection_timeout", proof_pid, None);
+                        EngineError::host(
+                            "engine_timeout",
+                            "Watcher engine did not respond before its timeout",
+                        )
+                    }
                     EngineOutputError::StdoutTooLarge | EngineOutputError::StderrTooLarge => {
                         EngineError::host(
                             "engine_protocol_error",
@@ -3925,12 +4001,15 @@ impl Engine {
                 "Watcher engine reported success with a failing exit status",
             )));
         }
-        envelope.data.ok_or_else(|| {
+        let data = envelope.data.ok_or_else(|| {
             commit_risk.map_post_dispatch(EngineError::host(
                 "engine_protocol_error",
                 "Watcher engine omitted response data",
             ))
-        })
+        })?;
+        #[cfg(windows)]
+        mark("success", proof_pid, None);
+        Ok(data)
     }
 }
 

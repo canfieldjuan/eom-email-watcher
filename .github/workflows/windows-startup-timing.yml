@@ -1,0 +1,96 @@
+name: Windows startup timing diagnostic
+
+on:
+  push:
+    branches: [proof/windows-startup-timing]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  matched-installed-startup:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v8.3.2
+        with:
+          python-version: "3.13"
+      - uses: pnpm/action-setup@v6.0.10
+        with:
+          version: 11.24.0
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "26"
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Download retained one-file installer
+        uses: actions/download-artifact@v8
+        with:
+          name: email-watcher-windows-nsis
+          run-id: 43688624140
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ew-baseline
+      - name: Download merged one-folder installer
+        uses: actions/download-artifact@v8
+        with:
+          name: email-watcher-windows-nsis
+          run-id: 48115530661
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ew-candidate
+      - name: Build the shared diagnostic desktop and trace reader
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $proof = Join-Path $env:RUNNER_TEMP 'ew-startup-timing'
+          New-Item -ItemType Directory -Path $proof | Out-Null
+          $candidate = Join-Path $env:RUNNER_TEMP 'ew-candidate/release-installer.exe'
+          if ((Get-FileHash -LiteralPath $candidate).Hash -ne '1f2d63a360467553e305afe96d9ac072c421f6f1ce151a86537cc6486f24e557') {
+            throw 'Verified candidate installer is required to build the diagnostic desktop'
+          }
+          $extracted = Join-Path $proof 'compile-resources'
+          & 7z x $candidate '-y' ('-o' + $extracted) '$8/eom-mail-engine.exe' '$8/eom-mail-engine-runtime/*'
+          $source = Join-Path $extracted '$8'
+          $triple = (rustc --print host-tuple).Trim()
+          $binaries = 'desktop/src-tauri/binaries'
+          New-Item -ItemType Directory -Path $binaries -Force | Out-Null
+          Copy-Item -LiteralPath (Join-Path $source 'eom-mail-engine.exe') -Destination "$binaries/eom-mail-engine-$triple.exe"
+          Copy-Item -LiteralPath (Join-Path $source 'eom-mail-engine-runtime') -Destination $binaries -Recurse
+          $override = Join-Path $proof 'diagnostic-tauri.json'
+          @{build=@{beforeBuildCommand='pnpm build'}} | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath $override -Encoding utf8NoBOM
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop tauri build --no-bundle --config $override
+          dotnet build scripts/windows_inbox_proof/trace/EngineTrace.csproj --configuration Release
+      - name: Capture both ordinary startups on this runner
+        shell: pwsh
+        run: |
+          ./scripts/windows_inbox_proof/collect-startup.ps1 `
+            -Evidence (Join-Path $env:RUNNER_TEMP 'ew-startup-timing') `
+            -DiagnosticDesktop 'desktop/src-tauri/target/release/eom-email-watcher-desktop.exe' `
+            -Baseline (Join-Path $env:RUNNER_TEMP 'ew-baseline/release-installer.exe') `
+            -Candidate (Join-Path $env:RUNNER_TEMP 'ew-candidate/release-installer.exe')
+      - name: Preserve bounded proof evidence
+        if: always()
+        shell: pwsh
+        run: |
+          uv run --locked python scripts/windows_inbox_proof/startup_timing.py (Join-Path $env:RUNNER_TEMP 'ew-startup-timing')
+      - name: Upload timing evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-startup-timing
+          path: |
+            ${{ runner.temp }}/ew-startup-timing/seed.json
+            ${{ runner.temp }}/ew-startup-timing/startup-timing.json
+            ${{ runner.temp }}/ew-startup-timing/*/launch.json
+            ${{ runner.temp }}/ew-startup-timing/*/host-phases.txt
+            ${{ runner.temp }}/ew-startup-timing/*/engine-delay.json

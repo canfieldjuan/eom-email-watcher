@@ -1177,7 +1177,17 @@ impl<W: AdmissionWorkerSet> AdmissionCoordinator<W> {
             if inner.state == AdmissionState::Admitted
                 && let Some(workers) = inner.workers.as_ref()
             {
-                if workers.revalidate().is_ok() {
+                let revalidated = workers.revalidate();
+                #[cfg(windows)]
+                if std::env::var_os("EOM_EMAIL_WATCHER_PROOF_ADMISSION_TRACE").is_some() {
+                    let outcome = match &revalidated {
+                        Ok(_) => "success",
+                        Err(error) if error.code == "engine_timeout" => "engine_timeout",
+                        Err(_) => "other_failure",
+                    };
+                    eprintln!("startup refresh: {outcome}");
+                }
+                if revalidated.is_ok() {
                     (
                         AdmissionTransition {
                             status: ConfigAdmissionStatus::Admitted,
