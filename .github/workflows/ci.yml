@@ -23,6 +23,16 @@ jobs:
         with:
           node-version: "26"
       - run: uv run pytest --cov=eom_email_watcher --cov-report=term-missing
+      - uses: actions/checkout@v7
+        with:
+          repository: canfieldjuan/connect-automate
+          ref: 715ec9dd935c98365a4c65b1c511fe019f147445
+          path: v1d-receiver-proof
+      - name: Verify offline lead reservation before RAW capture
+        env:
+          EW_V1D_RECEIVER_PROOF: "1"
+          PYTHONPATH: ${{ github.workspace }}/v1d-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -v tests/test_lead_capture_reservation.py
 
   windows-operation-lock:
     runs-on: windows-latest
@@ -52,6 +62,16 @@ jobs:
           tests/test_engine_api.py::test_check_defers_delivery_until_state_checked_ack
       - name: Verify RAW capture and TLS deadlines
         run: uv run pytest -o addopts= -v tests/test_lead_raw_capture.py
+      - uses: actions/checkout@v7
+        with:
+          repository: canfieldjuan/connect-automate
+          ref: 715ec9dd935c98365a4c65b1c511fe019f147445
+          path: v1d-receiver-proof
+      - name: Verify offline lead reservation before RAW capture
+        env:
+          EW_V1D_RECEIVER_PROOF: "1"
+          PYTHONPATH: ${{ github.workspace }}/v1d-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -v tests/test_lead_capture_reservation.py
 
   windows-package:
     runs-on: windows-latest

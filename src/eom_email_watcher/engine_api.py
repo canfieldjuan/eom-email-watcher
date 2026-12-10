@@ -32,6 +32,7 @@ from filelock import Timeout as FileLockTimeout
 from pydantic import StrictBool, TypeAdapter, ValidationError
 
 from . import deployment, inbox_conversations, private_storage, removal, source_locks, thread_reads
+from .automation.lead_capture import LeadCaptureAdapter, LeadCaptureUnavailable
 from .automation.rules import (
     RuleDefinition,
     RuleValidationError,
@@ -77,6 +78,7 @@ from .db import (
     CONNECT_PROVIDER_ABSENCE_DELAY_SECONDS,
     CONNECT_RETRY_DELAYS_SECONDS,
     MAX_THREAD_KEY_BYTES,
+    AutomationFire,
     AutomationRuleDetail,
     AutomationRuleLimitExceeded,
     AutomationRuleNotFound,
@@ -5124,6 +5126,8 @@ def _dispatch_automation_fire(
     fire = runtime.store.automation_fire(fire_id)
     if fire is None or fire.state not in {"pending_dispatch", "entitlement_paused"}:
         return
+    if fire.source_kind == "message_body":
+        return
     authorized = _automation_entitlement_active()
     definition = runtime.store.automation_fire_definition(fire)
     action = definition.action
@@ -5423,22 +5427,86 @@ def _dispatch_automation_fire(
         return
 
 
-def _dispatch_automation_fires(runtime: Runtime, *, limit: int) -> None:
+def _dispatch_reserved_lead(
+    runtime: Runtime,
+    fire: AutomationFire,
+    adapter: LeadCaptureAdapter,
+    deadline: float,
+) -> None:
+    queued = runtime.store.lead_capture_intent(fire.fire_id)
+    if queued is None:
+        return
+    intent, started = queued
+    if started:
+        return
+
+    def remaining() -> float:
+        value = _remaining_automation_dispatch_seconds(deadline)
+        assert value is not None
+        return value
+
+    def require_selection() -> None:
+        if intent.rule.sender not in runtime.config.allowlist:
+            raise LeadCaptureUnavailable("lead sender is no longer selected")
+        runtime.store.require_lead_capture_source(fire, intent)
+
+    try:
+        require_selection()
+        reservation = adapter.prepare(intent, remaining)
+        if (
+            reservation.intent != intent
+            or type(reservation.fence_generation) is not int
+            or not 1 <= reservation.fence_generation <= 2147483647
+            or reservation.expires_at.utcoffset() is None
+        ):
+            raise LeadCaptureUnavailable("lead prepare response does not bind the current intent")
+
+        def remaining_reserved() -> float:
+            until_expiry = (reservation.expires_at - datetime.now(UTC)).total_seconds()
+            if until_expiry <= 0:
+                raise LeadCaptureUnavailable("lead capture reservation expired")
+            return min(remaining(), until_expiry)
+
+        def capture_start_time() -> datetime:
+            remaining_reserved()
+            return datetime.now(UTC)
+
+        with runtime.store.source_locks((fire.message_id,), busy_message="Lead source is changing"):
+            remaining_reserved()
+            if adapter.observe(reservation, remaining_reserved) != reservation:
+                raise LeadCaptureUnavailable("lead capture reservation or fence changed")
+            require_selection()
+            runtime.store.begin_lead_capture(
+                fire, reservation, current_time=capture_start_time
+            )
+            remaining_reserved()
+            adapter.capture(intent, remaining_reserved)
+    except (LeadCaptureUnavailable, OperationLockBusy):
+        return
+
+
+def _dispatch_automation_fires(
+    runtime: Runtime, *, limit: int, lead_capture: LeadCaptureAdapter | None = None
+) -> None:
     deadline = time.monotonic() + AUTOMATION_DISPATCH_PHASE_SECONDS
     fires = runtime.store.automation_fires_in_states(
         ("pending_dispatch", "entitlement_paused"),
         limit=limit,
+        include_lead_body=lead_capture is not None,
     )
     for fire in fires:
         if time.monotonic() >= deadline:
             break
         budget_exhausted = False
         try:
-            _dispatch_automation_fire(
-                runtime,
-                fire.fire_id,
-                operation_deadline=deadline,
-            )
+            if lead_capture is not None and fire.source_kind == "message_body":
+                _dispatch_reserved_lead(runtime, fire, lead_capture, deadline)
+            else:
+                _dispatch_automation_fire(
+                    runtime,
+                    fire.fire_id,
+                    operation_deadline=deadline,
+                )
         except _AutomationDispatchBudgetExhausted:
             budget_exhausted = True
         except RuntimeError as exc:
