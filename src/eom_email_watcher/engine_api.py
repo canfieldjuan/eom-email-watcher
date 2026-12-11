@@ -5445,13 +5445,14 @@ def _dispatch_reserved_lead(
         assert value is not None
         return value
 
-    def require_selection() -> None:
-        if intent.rule.sender not in runtime.config.allowlist:
+    def require_selected_sender() -> None:
+        selection = config_admission_snapshot(runtime.config.path).config
+        if intent.rule.sender not in selection.allowlist:
             raise LeadCaptureUnavailable("lead sender is no longer selected")
-        runtime.store.require_lead_capture_source(fire, intent)
 
     try:
-        require_selection()
+        require_selected_sender()
+        runtime.store.require_lead_capture_source(fire, intent)
         reservation = adapter.prepare(intent, remaining)
         if (
             reservation.intent != intent
@@ -5468,6 +5469,8 @@ def _dispatch_reserved_lead(
             return min(remaining(), until_expiry)
 
         def capture_start_time() -> datetime:
+            # The claim calls this after it acquires the queue write transaction.
+            require_selected_sender()
             remaining_reserved()
             return datetime.now(UTC)
 
@@ -5475,13 +5478,12 @@ def _dispatch_reserved_lead(
             remaining_reserved()
             if adapter.observe(reservation, remaining_reserved) != reservation:
                 raise LeadCaptureUnavailable("lead capture reservation or fence changed")
-            require_selection()
             runtime.store.begin_lead_capture(
                 fire, reservation, current_time=capture_start_time
             )
             remaining_reserved()
             adapter.capture(intent, remaining_reserved)
-    except (LeadCaptureUnavailable, OperationLockBusy):
+    except (ConfigAdmissionUnavailableError, LeadCaptureUnavailable, OperationLockBusy):
         return
 
 

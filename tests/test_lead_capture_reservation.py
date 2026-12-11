@@ -15,6 +15,7 @@ from test_automation_rules import (
     exact_sender_admission,
     initialized_store,
 )
+from test_config import write_config
 from test_lead_raw_capture import RAW, SOURCE_ID, _body, _Response
 from test_lead_raw_capture import capture as capture
 
@@ -26,11 +27,17 @@ from eom_email_watcher.automation.lead_capture import (
     LeadReservation,
 )
 from eom_email_watcher.automation.rules import RuleValidationError, parse_rule_definition
+from eom_email_watcher.config import add_sender, load_config, remove_sender
 from eom_email_watcher.db import Store
 
 SENDER = "forms@example.test"
 RECEIVER_PIN = "715ec9dd935c98365a4c65b1c511fe019f147445"
 MESSAGE_ID = "local-synthetic-message"
+
+
+@pytest.fixture(autouse=True)
+def isolated_config_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path / "config-state"))
 
 
 def body_rule(route_digest="a" * 64) -> LeadBodyRule:
@@ -102,7 +109,10 @@ def queue_body(tmp_path, target=None):
     assert store.automation_fires_in_states(("pending_dispatch",)) == ()
     reopened = Store(store.path)
     reopened.initialize()
-    runtime = SimpleNamespace(store=reopened, config=SimpleNamespace(allowlist={SENDER}))
+    config_path = tmp_path / "lead-config.toml"
+    write_config(config_path, include_sender=False)
+    add_sender(config_path, SENDER)
+    runtime = SimpleNamespace(store=reopened, config=load_config(config_path))
     return runtime, fire_id
 
 
@@ -168,7 +178,6 @@ def test_dispatch_records_reservation_before_one_raw_read(tmp_path, capture):
         "expired",
         "fence",
         "until",
-        "revoked",
         "mailbox",
         "rule",
         "prepare-id",
@@ -212,8 +221,6 @@ def test_authority_changes_during_prepare_prevent_raw_read(tmp_path, capture, ch
             return replace(result, fence_generation=2)
         if change == "until":
             return replace(result, expires_at=result.expires_at + timedelta(minutes=1))
-        if change == "revoked":
-            runtime.config.allowlist.clear()
         if change == "mailbox":
             runtime.store.reconcile_mailbox_identity(
                 "gmail", "gmail-default", "b" * 64, legacy_status="replacement"
@@ -300,12 +307,69 @@ def test_removed_message_keeps_prepare_reference_and_cannot_recapture(tmp_path, 
     )
 
 
-def test_unselected_sender_does_not_call_prepare(tmp_path, capture):
+@pytest.mark.parametrize("phase", ["before", "prepare", "observe", "claim"])
+def test_removed_sender_cannot_start_capture(tmp_path, capture, phase):
     runtime, fire_id = queue_body(tmp_path)
     adapter = RecordingAdapter(runtime, fire_id, capture)
-    runtime.config.allowlist.clear()
+    if phase == "before":
+        remove_sender(runtime.config.path, SENDER)
+    elif phase == "claim":
+        original_claim = runtime.store.begin_lead_capture
+
+        def revoke_before_claim(*args, **kwargs):
+            remove_sender(runtime.config.path, SENDER)
+            return original_claim(*args, **kwargs)
+
+        runtime.store.begin_lead_capture = revoke_before_claim
+    else:
+        original = getattr(adapter, phase)
+
+        def revoke_after_call(*args):
+            result = original(*args)
+            remove_sender(runtime.config.path, SENDER)
+            return result
+
+        setattr(adapter, phase, revoke_after_call)
     engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=adapter)
-    assert adapter.prepared == adapter.requests == []
+    assert SENDER not in load_config(runtime.config.path).allowlist
+    assert len(adapter.prepared) == int(phase != "before")
+    assert adapter.requests == adapter.streams == []
+    assert runtime.store.lead_capture_intent(fire_id)[1] is False
+
+
+def test_unavailable_config_after_observe_refuses_capture(tmp_path, capture):
+    runtime, fire_id = queue_body(tmp_path)
+    adapter = RecordingAdapter(runtime, fire_id, capture)
+    original = adapter.observe
+
+    def move_config(reservation, remaining):
+        result = original(reservation, remaining)
+        path = runtime.config.path
+        path.rename(path.with_suffix(".unavailable"))
+        return result
+
+    adapter.observe = move_config
+    engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=adapter)
+    assert len(adapter.observed) == 1
+    assert adapter.requests == adapter.streams == []
+    assert runtime.store.lead_capture_intent(fire_id)[1] is False
+
+
+def test_unrelated_watchlist_edit_preserves_selected_capture(tmp_path, capture):
+    runtime, fire_id = queue_body(tmp_path)
+    adapter = RecordingAdapter(runtime, fire_id, capture)
+    other_sender = "other@example.test"
+    add_sender(runtime.config.path, other_sender)
+    original = adapter.observe
+
+    def remove_other_sender(reservation, remaining):
+        result = original(reservation, remaining)
+        remove_sender(runtime.config.path, other_sender)
+        return result
+
+    adapter.observe = remove_other_sender
+    engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=adapter)
+    assert adapter.captured == [RAW]
 
 
 def test_dispatch_budget_expired_during_prepare_does_not_observe_or_capture(
@@ -336,6 +400,39 @@ def test_body_admission_refuses_other_receiver_route(tmp_path):
     with pytest.raises(LeadCaptureUnavailable, match="route changed"):
         store.admit_lead_body(**arguments)
     assert store.automation_fires_for_message(MESSAGE_ID) == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "organization_id", "host_id", "namespace_id", "enrolled_machine_id", "proof_reference",
+        "policy_id", "policy_version", "physical_message_id",
+    ],
+)
+def test_readmission_refuses_changed_prepare_identity(tmp_path, field):
+    store, arguments = selected_message(tmp_path)
+    fire_id = store.admit_lead_body(**arguments)
+    fire = store.automation_fire(fire_id)
+    intent = store.lead_capture_intent(fire_id)
+    attempts = store.automation_fire_attempts(fire_id)
+    assert store.admit_lead_body(**arguments) == fire_id
+    if field == "physical_message_id":
+        with store.connection() as db:
+            db.execute(
+                "UPDATE messages SET provider_message_id=? WHERE message_id=?",
+                ("replacement-synthetic-source", MESSAGE_ID),
+            )
+    else:
+        changed = arguments["target"].model_copy(
+            update={field: 2 if field == "policy_version" else uuid4()}
+        )
+        assert changed.route_digest == arguments["target"].route_digest
+        arguments["target"] = changed
+    with pytest.raises(LeadCaptureUnavailable, match="prepare identity changed"):
+        store.admit_lead_body(**arguments)
+    assert store.automation_fires_for_message(MESSAGE_ID) == [fire]
+    assert store.lead_capture_intent(fire_id) == intent
+    assert store.automation_fire_attempts(fire_id) == attempts
 
 
 @pytest.mark.integration
