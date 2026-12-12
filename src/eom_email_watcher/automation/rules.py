@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ..config import normalize_validated_address
 from ..mime import AttachmentDescriptor
+from .lead_capture import LeadBodyRule
 
 MAX_RULE_DEFINITION_BYTES = 16 * 1024
 MAX_AUTOMATION_RULES = 100
@@ -268,6 +269,15 @@ def parse_rule_definition(value: object) -> RuleDefinition:
         raise RuleValidationError(_bounded_reason(exc)) from None
 
 
+def parse_stored_rule_definition(value: object) -> RuleDefinition | LeadBodyRule:
+    if isinstance(value, dict) and value.get("source_kind") == "message_body":
+        try:
+            return LeadBodyRule.model_validate(value)
+        except ValidationError as exc:
+            raise RuleValidationError(_bounded_reason(exc)) from None
+    return parse_rule_definition(value)
+
+
 def prepare_rule_definition(value: object) -> RuleDefinition:
     """Prepare human subject input; strict parsing remains the admission owner."""
     if isinstance(value, dict) and isinstance(value.get("conditions"), list):
@@ -285,7 +295,7 @@ def prepare_rule_definition(value: object) -> RuleDefinition:
     return parse_rule_definition(value)
 
 
-def canonical_rule_definition(definition: RuleDefinition) -> bytes:
+def canonical_rule_definition(definition: RuleDefinition | LeadBodyRule) -> bytes:
     """Materialize defaults and encode the contracted canonical JSON bytes."""
     raw = json.dumps(
         definition.model_dump(mode="json", exclude_defaults=False),

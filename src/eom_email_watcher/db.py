@@ -10,7 +10,7 @@ import re
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -20,6 +20,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from connect_automate import connect
+from pydantic import ValidationError
 
 from . import (
     body_state,
@@ -29,6 +30,13 @@ from . import (
     removal,
     source_locks,
     thread_migration,
+)
+from .automation.lead_capture import (
+    LeadBodyRule,
+    LeadCaptureIntent,
+    LeadCaptureTarget,
+    LeadCaptureUnavailable,
+    LeadReservation,
 )
 from .automation.rules import (
     MAX_AUTOMATION_ATTACHMENTS,
@@ -40,6 +48,7 @@ from .automation.rules import (
     canonical_rule_definition,
     match_rules,
     parse_rule_definition,
+    parse_stored_rule_definition,
 )
 from .config import (
     EXACT_SENDER_SELECTOR_PREFIX,
@@ -794,16 +803,41 @@ CREATE INDEX IF NOT EXISTS idx_automation_fires_state
     ON automation_fires(state, created_at, fire_id);
 CREATE INDEX IF NOT EXISTS idx_automation_fires_message
     ON automation_fires(message_id, part_id);
+CREATE TABLE IF NOT EXISTS lead_capture_intents (
+    fire_id TEXT PRIMARY KEY CHECK (length(fire_id) = 36),
+    intent_json BLOB NOT NULL CHECK (typeof(intent_json) = 'blob'
+        AND length(intent_json) BETWEEN 2 AND 4096 AND json_valid(CAST(intent_json AS TEXT))),
+    fence_generation INTEGER CHECK (fence_generation BETWEEN 1 AND 2147483647),
+    reservation_expires_at TEXT,
+    capture_started_at TEXT,
+    CHECK ((fence_generation IS NULL) = (reservation_expires_at IS NULL)
+        AND (fence_generation IS NULL) = (capture_started_at IS NULL))
+);
+CREATE TRIGGER IF NOT EXISTS lead_capture_intents_immutable
+BEFORE UPDATE ON lead_capture_intents
+WHEN NEW.fire_id <> OLD.fire_id OR NEW.intent_json <> OLD.intent_json
+    OR OLD.capture_started_at IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'lead capture intent is immutable after start');
+END;
+CREATE TRIGGER IF NOT EXISTS automation_fires_delete_lead_intent
+AFTER DELETE ON automation_fires
+BEGIN
+    DELETE FROM lead_capture_intents WHERE fire_id = OLD.fire_id;
+END;
 CREATE TRIGGER IF NOT EXISTS automation_fires_require_sources
 BEFORE INSERT ON automation_fires
 WHEN NOT EXISTS (
         SELECT 1 FROM automation_rule_versions
         WHERE rule_id = NEW.rule_id AND version = NEW.rule_version
           AND kind = 'definition'
-    ) OR NOT EXISTS (
+    ) OR (NOT EXISTS (
         SELECT 1 FROM message_attachments
         WHERE message_id = NEW.message_id AND part_id = NEW.part_id
-    )
+    ) AND NOT (
+        NEW.part_id = 'body'
+        AND EXISTS (SELECT 1 FROM lead_capture_intents WHERE fire_id = NEW.fire_id)
+    ))
 BEGIN
     SELECT RAISE(ABORT, 'automation fire source is invalid');
 END;
@@ -847,6 +881,8 @@ BEGIN
     WHERE fire_id IN (
         SELECT fire_id FROM automation_fires
         WHERE message_id = OLD.message_id
+          AND NOT EXISTS (SELECT 1 FROM lead_capture_intents AS lead
+                          WHERE lead.fire_id = automation_fires.fire_id)
           AND (
             state IN ('pending_dispatch', 'awaiting_confirmation')
             OR (state = 'entitlement_paused' AND job_id IS NULL)
@@ -856,6 +892,8 @@ BEGIN
     WHERE fire_id IN (
         SELECT fire_id FROM automation_fires
         WHERE message_id = OLD.message_id
+          AND NOT EXISTS (SELECT 1 FROM lead_capture_intents AS lead
+                          WHERE lead.fire_id = automation_fires.fire_id)
           AND (
             state IN ('pending_dispatch', 'awaiting_confirmation')
             OR (state = 'entitlement_paused' AND job_id IS NULL)
@@ -863,6 +901,8 @@ BEGIN
     );
     DELETE FROM automation_fires
     WHERE message_id = OLD.message_id
+      AND NOT EXISTS (SELECT 1 FROM lead_capture_intents AS lead
+                      WHERE lead.fire_id = automation_fires.fire_id)
       AND (
         state IN ('pending_dispatch', 'awaiting_confirmation')
         OR (state = 'entitlement_paused' AND job_id IS NULL)
@@ -1674,6 +1714,7 @@ class AutomationFire:
     authorized_pending_seconds: int
     created_at: str
     updated_at: str
+    source_kind: Literal["attachment", "message_body"] = "attachment"
 
 
 @dataclass(frozen=True)
@@ -1721,7 +1762,9 @@ def _automation_run(row: sqlite3.Row) -> AutomationRun:
     return AutomationRun(**dict(row))
 
 
-def _automation_fire(row: sqlite3.Row) -> AutomationFire:
+def _automation_fire(
+    row: sqlite3.Row, *, source_kind: Literal["attachment", "message_body"] = "attachment"
+) -> AutomationFire:
     prepared = row["prepared_identity_json"]
     return AutomationFire(
         fire_id=str(row["fire_id"]),
@@ -1743,7 +1786,82 @@ def _automation_fire(row: sqlite3.Row) -> AutomationFire:
         authorized_pending_seconds=int(row["authorized_pending_seconds"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
+        source_kind=source_kind,
     )
+
+
+def _insert_automation_fire(
+    db: sqlite3.Connection,
+    *,
+    fire_id: str,
+    request_id: str,
+    event_id: str,
+    rule_id: str,
+    rule_version: int,
+    message_id: str,
+    part_id: str,
+    provider: str,
+    account_id: str,
+    mailbox_identity_key: str,
+    stamp: str,
+) -> None:
+    db.execute(
+        """INSERT INTO automation_fires(
+            fire_id, event_id, rule_id, rule_version, message_id, part_id,
+            action_kind, state, state_version, pending_since, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'connect.invoke', 'pending_dispatch', 1, ?, ?, ?)""",
+        (fire_id, event_id, rule_id, rule_version, message_id, part_id, stamp, stamp, stamp),
+    )
+    db.execute(
+        """INSERT INTO automation_fire_source_identities(
+            fire_id, provider, account_id, mailbox_identity_key, message_id, part_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (fire_id, provider, account_id, mailbox_identity_key, message_id, part_id, stamp),
+    )
+    db.execute(
+        """INSERT INTO automation_fire_attempts(
+            fire_id, attempt_no, dispatch_request_id, created_at
+        ) VALUES (?, 1, ?, ?)""",
+        (fire_id, request_id, stamp),
+    )
+
+
+def _current_lead_body_source(
+    db: sqlite3.Connection, message_id: str, rule_id: str, rule_version: int
+) -> tuple[LeadBodyRule, str]:
+    if not removal.CONTENT.message_available(db, message_id):
+        raise LeadCaptureUnavailable("lead source is unavailable")
+    row = db.execute(
+        """SELECT m.provider, m.account_id, m.mailbox_identity_key, m.provider_message_id,
+                  m.sender, m.admission_kind, m.admission_selector_id,
+                  v.definition_json, v.definition_sha256
+        FROM messages AS m
+        JOIN mail_accounts AS a ON a.provider = m.provider AND a.account_id = m.account_id
+            AND a.mailbox_identity_key = m.mailbox_identity_key
+        JOIN automation_rules AS r ON r.rule_id = ? AND r.current_version = ?
+        JOIN automation_rule_versions AS v
+            ON v.rule_id = r.rule_id AND v.version = r.current_version
+        WHERE m.message_id = ? AND r.enabled = 1 AND r.deleted = 0 AND v.kind = 'definition'
+            AND v.scope_mailbox_identity_key = m.mailbox_identity_key""",
+        (rule_id, rule_version, message_id),
+    ).fetchone()
+    if row is None:
+        raise LeadCaptureUnavailable("lead rule or mailbox is no longer current")
+    encoded = bytes(row["definition_json"])
+    try:
+        rule = LeadBodyRule.model_validate_json(encoded)
+    except ValidationError:
+        raise LeadCaptureUnavailable("lead rule is invalid") from None
+    if (
+        hashlib.sha256(encoded).hexdigest() != row["definition_sha256"]
+        or canonical_rule_definition(rule) != encoded
+        or (row["provider"], row["account_id"], row["mailbox_identity_key"], row["sender"])
+        != (rule.provider, rule.account_id, rule.mailbox_identity_key, rule.sender)
+        or row["admission_kind"] != "exact_sender"
+        or row["admission_selector_id"] != exact_sender_selector_id(rule.sender)
+    ):
+        raise LeadCaptureUnavailable("lead source does not match its selected rule")
+    return rule, str(row["provider_message_id"])
 
 
 def _automation_event(row: sqlite3.Row) -> AutomationEvent:
@@ -4779,6 +4897,7 @@ def _ensure_automate_core_schema(db: sqlite3.Connection, current_version: int) -
         _migrate_automation_fires_v22(db)
     db.execute("DROP TRIGGER IF EXISTS messages_delete_pending_automation_fires")
     db.execute("DROP TRIGGER IF EXISTS connect_jobs_delete_linked_automation_fires")
+    db.execute("DROP TRIGGER IF EXISTS automation_fires_require_sources")
     _execute_transactional_script(db, _AUTOMATION_FIRE_TABLES_SQL)
     db.execute("DROP TRIGGER IF EXISTS messages_delete_connect_attachment_jobs")
     db.execute(_CONNECT_JOBS_DELETE_TRIGGER_V19_SQL)
@@ -8603,8 +8722,7 @@ class Store:
             encoded = bytes(row["definition_json"])
             if hashlib.sha256(encoded).hexdigest() != str(row["definition_sha256"]):
                 raise RuleValidationError("stored definition digest does not match")
-            decoded = json.loads(encoded)
-            parsed = parse_rule_definition(decoded)
+            parsed = parse_stored_rule_definition(json.loads(encoded))
             if canonical_rule_definition(parsed) != encoded:
                 raise RuleValidationError("stored definition is not canonical")
             definition = parsed.model_dump(mode="json", exclude_defaults=False)
@@ -8653,10 +8771,10 @@ class Store:
     @staticmethod
     def _automation_rule_scope_identity(
         db: sqlite3.Connection,
-        definition: RuleDefinition,
+        definition: RuleDefinition | LeadBodyRule,
         expected_account_identity: str | None,
     ) -> str | None:
-        scope = definition.scope
+        scope = definition if isinstance(definition, LeadBodyRule) else definition.scope
         if scope.account_id is None:
             if expected_account_identity is not None:
                 raise ValueError("mailbox identity is only valid for account-scoped rules")
@@ -8725,7 +8843,7 @@ class Store:
 
     def put_automation_rule(
         self,
-        definition: RuleDefinition | object,
+        definition: object,
         *,
         rule_id: str | None = None,
         expected_version: int | None = None,
@@ -8733,11 +8851,17 @@ class Store:
         selection: connect.DiscoveredCapability | None = None,
         now: datetime | None = None,
     ) -> AutomationRuleDetail:
-        parsed = parse_rule_definition(
-            definition.model_dump(mode="python", exclude_defaults=False)
-            if isinstance(definition, RuleDefinition)
-            else definition
-        )
+        if isinstance(definition, LeadBodyRule):
+            parsed = LeadBodyRule.model_validate(definition)
+            if selection is not None:
+                raise RuleValidationError("lead capture uses its pinned receiver route")
+            expected_account_identity = parsed.mailbox_identity_key
+        else:
+            parsed = parse_rule_definition(
+                definition.model_dump(mode="python", exclude_defaults=False)
+                if isinstance(definition, RuleDefinition)
+                else definition
+            )
         encoded = canonical_rule_definition(parsed)
         digest = hashlib.sha256(encoded).hexdigest()
         stamp = (now or datetime.now(UTC)).astimezone(UTC).isoformat()
@@ -8850,7 +8974,7 @@ class Store:
             encoded = bytes(row["definition_json"])
             if hashlib.sha256(encoded).hexdigest() != str(row["definition_sha256"]):
                 raise RuleValidationError("stored definition digest does not match")
-            definition = parse_rule_definition(json.loads(encoded))
+            definition = parse_stored_rule_definition(json.loads(encoded))
             if canonical_rule_definition(definition) != encoded:
                 raise RuleValidationError("stored definition is not canonical")
             scope_identity = (
@@ -8977,11 +9101,17 @@ class Store:
     def automation_fires_for_message(self, message_id: str) -> list[AutomationFire]:
         with self.connection() as db:
             rows = db.execute(
-                """SELECT * FROM automation_fires
-                WHERE message_id = ? ORDER BY created_at, fire_id""",
+                """SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
+                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
+                WHERE f.message_id = ? ORDER BY f.created_at, f.fire_id""",
                 (message_id,),
             ).fetchall()
-        return [_automation_fire(row) for row in rows]
+        return [
+            _automation_fire(
+                row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
+            )
+            for row in rows
+        ]
 
     def automation_fire_attempts(self, fire_id: str) -> list[AutomationFireAttempt]:
         with self.connection() as db:
@@ -8995,15 +9125,23 @@ class Store:
     def automation_fire(self, fire_id: str) -> AutomationFire | None:
         with self.connection() as db:
             row = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
+                """SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
+                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
+                WHERE f.fire_id = ?""",
+                (fire_id,),
             ).fetchone()
-        return _automation_fire(row) if row is not None else None
+        if row is None:
+            return None
+        return _automation_fire(
+            row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
+        )
 
     def automation_fires_in_states(
         self,
         states: Sequence[str],
         *,
         limit: int = CONNECT_QUEUE_MAX_JOBS,
+        include_lead_body: bool = False,
     ) -> tuple[AutomationFire, ...]:
         normalized = tuple(states)
         if (
@@ -9016,12 +9154,164 @@ class Store:
         placeholders = ",".join("?" for _ in normalized)
         with self.connection() as db:
             rows = db.execute(
-                f"""SELECT * FROM automation_fires
-                WHERE state IN ({placeholders})
-                ORDER BY updated_at, fire_id LIMIT ?""",
-                (*normalized, limit),
+                f"""SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
+                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
+                WHERE f.state IN ({placeholders})
+                  AND (lead.fire_id IS NULL OR (? AND lead.capture_started_at IS NULL))
+                ORDER BY f.updated_at, f.fire_id LIMIT ?""",
+                (*normalized, include_lead_body, limit),
             ).fetchall()
-        return tuple(_automation_fire(row) for row in rows)
+        return tuple(
+            _automation_fire(
+                row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
+            )
+            for row in rows
+        )
+
+    def admit_lead_body(
+        self,
+        *,
+        message_id: str,
+        rule_id: str,
+        rule_version: int,
+        target: LeadCaptureTarget,
+        now: datetime | None = None,
+    ) -> str:
+        """Admit one already-selected message into the existing fire and attempt queue."""
+        timestamp = now or datetime.now(UTC)
+        stamp = timestamp.isoformat()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rule, physical_message_id = _current_lead_body_source(
+                db, message_id, rule_id, rule_version
+            )
+            if rule.route_digest != target.route_digest:
+                raise LeadCaptureUnavailable("lead receiver route changed")
+            existing = db.execute(
+                """SELECT f.fire_id, lead.intent_json FROM automation_fires AS f
+                JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
+                WHERE f.message_id = ? AND f.rule_id = ? AND f.rule_version = ?""",
+                (message_id, rule_id, rule_version),
+            ).fetchone()
+            if existing is not None:
+                intent = LeadCaptureIntent.model_validate_json(existing["intent_json"])
+                if (intent.rule, intent.target, intent.physical_message_id) != (
+                    rule, target, physical_message_id
+                ):
+                    raise LeadCaptureUnavailable("lead prepare identity changed")
+                return str(existing["fire_id"])
+            intent = LeadCaptureIntent(
+                target=target,
+                handoff_id=uuid.uuid4(),
+                control_id=uuid.uuid4(),
+                job_id=uuid.uuid4(),
+                receiver_event_id=uuid.uuid4(),
+                watcher_event_id=_message_suppression_key(
+                    rule.provider, rule.account_id, physical_message_id, rule.mailbox_identity_key
+                ),
+                rule_id=uuid.UUID(rule_id),
+                rule_version=rule_version,
+                physical_message_id=physical_message_id,
+                rule=rule,
+                created_at=timestamp,
+            )
+            fire_id = str(uuid.uuid4())
+            db.execute(
+                "INSERT INTO lead_capture_intents (fire_id, intent_json) VALUES (?, ?)",
+                (fire_id, intent.model_dump_json().encode()),
+            )
+            _insert_automation_fire(
+                db,
+                fire_id=fire_id,
+                request_id=str(intent.job_id),
+                event_id=intent.watcher_event_id,
+                rule_id=rule_id,
+                rule_version=rule_version,
+                message_id=message_id,
+                part_id="body",
+                provider=rule.provider,
+                account_id=rule.account_id,
+                mailbox_identity_key=rule.mailbox_identity_key,
+                stamp=stamp,
+            )
+            return fire_id
+
+    def lead_capture_intent(self, fire_id: str) -> tuple[LeadCaptureIntent, bool] | None:
+        with self.connection() as db:
+            row = db.execute(
+                """SELECT intent_json, capture_started_at
+                FROM lead_capture_intents WHERE fire_id = ?""",
+                (fire_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            LeadCaptureIntent.model_validate_json(row["intent_json"]),
+            row["capture_started_at"] is not None,
+        )
+
+    def require_lead_capture_source(self, fire: AutomationFire, intent: LeadCaptureIntent) -> None:
+        with self.connection() as db:
+            db.execute("BEGIN")
+            self._require_lead_capture_source(db, fire, intent)
+
+    @staticmethod
+    def _require_lead_capture_source(
+        db: sqlite3.Connection, fire: AutomationFire, intent: LeadCaptureIntent
+    ) -> None:
+        current = db.execute(
+            """SELECT f.state, f.state_version, f.event_id, f.message_id, f.part_id,
+                      f.rule_id, f.rule_version, a.dispatch_request_id,
+                      l.intent_json, l.capture_started_at
+            FROM automation_fires AS f
+            JOIN automation_fire_attempts AS a
+                ON a.fire_id = f.fire_id AND a.attempt_no = f.current_attempt_no
+            JOIN lead_capture_intents AS l ON l.fire_id = f.fire_id
+            WHERE f.fire_id = ?""",
+            (fire.fire_id,),
+        ).fetchone()
+        if (
+            current is None
+            or current["state"] != "pending_dispatch"
+            or current["state_version"] != fire.state_version
+            or current["capture_started_at"] is not None
+            or (current["message_id"], current["part_id"]) != (fire.message_id, "body")
+            or (current["rule_id"], current["rule_version"])
+            != (str(intent.rule_id), intent.rule_version)
+            or current["event_id"] != intent.watcher_event_id
+            or current["dispatch_request_id"] != str(intent.job_id)
+            or LeadCaptureIntent.model_validate_json(current["intent_json"]) != intent
+        ):
+            raise LeadCaptureUnavailable("lead capture is no longer pending")
+        rule, physical_message_id = _current_lead_body_source(
+            db, fire.message_id, fire.rule_id, fire.rule_version
+        )
+        if (rule, physical_message_id) != (intent.rule, intent.physical_message_id):
+            raise LeadCaptureUnavailable("lead capture source changed")
+
+    def begin_lead_capture(
+        self,
+        fire: AutomationFire,
+        reservation: LeadReservation,
+        *,
+        current_time: Callable[[], datetime],
+    ) -> None:
+        """Commit the reservation and single capture start before returning to dispatch."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_lead_capture_source(db, fire, reservation.intent)
+            now = current_time()
+            if reservation.expires_at <= now:
+                raise LeadCaptureUnavailable("lead capture reservation expired")
+            changed = db.execute(
+                """UPDATE lead_capture_intents
+                SET fence_generation = ?, reservation_expires_at = ?, capture_started_at = ?
+                WHERE fire_id = ?""",
+                (reservation.fence_generation, reservation.expires_at.isoformat(),
+                 now.isoformat(), fire.fire_id),
+            )
+            if changed.rowcount != 1:
+                raise LeadCaptureUnavailable("lead capture start could not be recorded")
 
     def automation_rule_selection(
         self, rule_id: str, version: int
@@ -14134,45 +14424,19 @@ class Store:
                     mailbox_identity_key,
                 )
                 for fire in matched:
-                    fire_id = str(uuid.uuid4())
-                    db.execute(
-                        """INSERT INTO automation_fires(
-                            fire_id, event_id, rule_id, rule_version, message_id, part_id,
-                            action_kind, state, state_version, pending_since, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'connect.invoke',
-                            'pending_dispatch', 1, ?, ?, ?)""",
-                        (
-                            fire_id,
-                            event_id,
-                            fire.rule_id,
-                            fire.rule_version,
-                            message_id,
-                            fire.part_id,
-                            stamp,
-                            stamp,
-                            stamp,
-                        ),
-                    )
-                    db.execute(
-                        """INSERT INTO automation_fire_source_identities(
-                            fire_id, provider, account_id, mailbox_identity_key,
-                            message_id, part_id, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            fire_id,
-                            str(source["provider"]),
-                            str(source["account_id"]),
-                            mailbox_identity_key,
-                            message_id,
-                            fire.part_id,
-                            stamp,
-                        ),
-                    )
-                    db.execute(
-                        """INSERT INTO automation_fire_attempts(
-                            fire_id, attempt_no, dispatch_request_id, created_at
-                        ) VALUES (?, 1, ?, ?)""",
-                        (fire_id, str(uuid.uuid4()), stamp),
+                    _insert_automation_fire(
+                        db,
+                        fire_id=str(uuid.uuid4()),
+                        request_id=str(uuid.uuid4()),
+                        event_id=event_id,
+                        rule_id=fire.rule_id,
+                        rule_version=fire.rule_version,
+                        message_id=message_id,
+                        part_id=fire.part_id,
+                        provider=str(source["provider"]),
+                        account_id=str(source["account_id"]),
+                        mailbox_identity_key=mailbox_identity_key,
+                        stamp=stamp,
                     )
             if (
                 scheduling_automation_principal_key is not None
