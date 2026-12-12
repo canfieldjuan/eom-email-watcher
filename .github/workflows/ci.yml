@@ -28,11 +28,13 @@ jobs:
           repository: canfieldjuan/connect-automate
           ref: 715ec9dd935c98365a4c65b1c511fe019f147445
           path: v1d-receiver-proof
-      - name: Verify offline lead reservation before RAW capture
+      - name: Verify offline lead reservation and exact signed MIME bytes
         env:
           EW_V1D_RECEIVER_PROOF: "1"
           PYTHONPATH: ${{ github.workspace }}/v1d-receiver-proof/src
-        run: uv run --no-sync pytest -o addopts= -v tests/test_lead_capture_reservation.py
+        run: >-
+          uv run --no-sync pytest -o addopts= -sv
+          tests/test_lead_capture_reservation.py tests/test_lead_form.py
 
   windows-operation-lock:
     runs-on: windows-latest
@@ -67,11 +69,13 @@ jobs:
           repository: canfieldjuan/connect-automate
           ref: 715ec9dd935c98365a4c65b1c511fe019f147445
           path: v1d-receiver-proof
-      - name: Verify offline lead reservation before RAW capture
+      - name: Verify offline lead reservation and exact signed MIME bytes
         env:
           EW_V1D_RECEIVER_PROOF: "1"
           PYTHONPATH: ${{ github.workspace }}/v1d-receiver-proof/src
-        run: uv run --no-sync pytest -o addopts= -v tests/test_lead_capture_reservation.py
+        run: >-
+          uv run --no-sync pytest -o addopts= -sv
+          tests/test_lead_capture_reservation.py tests/test_lead_form.py
 
   windows-package:
     runs-on: windows-latest
