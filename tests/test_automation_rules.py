@@ -485,6 +485,7 @@ def test_rule_cas_noop_and_atomic_analysis_create_one_durable_fire(tmp_path: Pat
 
     fires = store.automation_fires_for_message("message-1")
     assert len(fires) == 1
+    assert fires[0].source_kind == "attachment"
     assert fires[0].rule_id == enabled.summary.rule_id
     assert fires[0].rule_version == enabled.summary.version
     assert fires[0].state == "pending_dispatch"

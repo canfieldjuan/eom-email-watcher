@@ -1,0 +1,838 @@
+"""Offline Email Watcher to Automate proof with transient signed form bytes."""
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+from sqlite3 import IntegrityError
+from sqlite3 import connect as sqlite_connect
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import ValidationError
+from test_lead_capture_reservation import (
+    MAILBOX_IDENTITY_KEY,
+    RECEIVER_PIN,
+    queue_body,
+    target_for,
+)
+from test_lead_form import BODY, FIXTURE, FixtureResolver, wire_message
+from test_lead_form import signing as signing
+from test_lead_raw_capture import _body, _Response
+from test_lead_raw_capture import capture as capture
+
+from eom_email_watcher import engine_api
+from eom_email_watcher.automation.lead_capture import (
+    LeadCaptureUnavailable,
+    LeadDeliveryReceipt,
+    LeadReservation,
+    LeadUploadReference,
+)
+from eom_email_watcher.automation.lead_form import verify_lead_form
+from eom_email_watcher.config import exact_sender_selector_id
+from eom_email_watcher.db import Store
+
+MEDIA_TYPE = "application/json"
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+
+def instant(value):
+    return value.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parts(intent):
+    target = intent.target
+    scope = {
+        "host_id": str(target.host_id),
+        "organization_id": str(target.organization_id),
+        "namespace_id": str(target.namespace_id),
+        "event_id": str(intent.receiver_event_id),
+        "route_digest": target.route_digest,
+    }
+    source = {
+        "namespace_id": scope["namespace_id"],
+        "provider": intent.rule.provider,
+        "account_id": intent.rule.account_id,
+        "mailbox_identity_key": intent.rule.mailbox_identity_key,
+        "message_id": intent.physical_message_id,
+    }
+    return scope, source
+
+
+def prepare_request(intent, route):
+    from connect_automate.lead_intake.custody_protocol import PrepareRequest
+
+    scope, source = parts(intent)
+    return PrepareRequest.model_validate(
+        {
+            "schema_version": "1.0",
+            "operation": "prepare",
+            "handoff_id": str(intent.handoff_id),
+            "job_id": str(intent.job_id),
+            "control_id": str(intent.control_id),
+            "scope": scope,
+            "enrolled_machine_id": str(intent.target.enrolled_machine_id),
+            "proof_reference": str(intent.target.proof_reference),
+            "expected_fence_generation": None,
+            "payload": {
+                "source": source,
+                "watcher_event_id": intent.watcher_event_id,
+                "rule_id": str(intent.rule_id),
+                "rule_version": intent.rule_version,
+                "policy_id": str(intent.target.policy_id),
+                "policy_version": intent.target.policy_version,
+                "route": route,
+            },
+        }
+    )
+
+
+def signed_source(intent, form, signer, key_id, snapshot_id, captured_at, deadline):
+    from connect_automate.lead_intake.auth import source_signing_bytes
+    from connect_automate.lead_intake.source import (
+        UntrustedSource,
+        canonical_source,
+        payload_digest,
+    )
+
+    scope, source = parts(intent)
+    authorization = {
+        "host_id": scope["host_id"],
+        "key_id": str(key_id),
+        "signature": base64.urlsafe_b64encode(bytes(64)).decode().rstrip("="),
+    }
+    value = {
+        "authorization": authorization,
+        "payload": {
+            "schema": "lead.source.admission",
+            "schema_version": "2.0",
+            "organization_id": scope["organization_id"],
+            "event_id": scope["event_id"],
+            "watcher_event_id": intent.watcher_event_id,
+            "occurred_at": instant(captured_at),
+            "source": source,
+            "trigger": {
+                "rule_id": str(intent.rule_id),
+                "rule_version": intent.rule_version,
+                "admission_kind": "exact_sender",
+                "selector_id": exact_sender_selector_id(intent.rule.sender),
+                "input_kind": "message_body",
+                "part_id": "body",
+            },
+            "snapshot": {
+                "snapshot_id": str(snapshot_id),
+                "representation": "exact-mime-part",
+                "template_id": "synthetic-form-v1",
+                "captured_at": instant(captured_at),
+                "part": {
+                    "part_id": form.part_id,
+                    "media_type": "text/plain",
+                    "charset": "utf-8",
+                    "content_base64": base64.b64encode(form.body).decode("ascii"),
+                    "sha256": form.body_sha256,
+                    "source_owner_evidence": {
+                        "raw_message_sha256": form.raw_sha256,
+                        "signing_domain": form.signing_domain,
+                        "signing_selector": form.signing_selector,
+                    },
+                },
+                "attachments": {"count": 0, "processing": "not_processed"},
+            },
+            "retention": {
+                "policy_id": str(intent.target.policy_id),
+                "policy_version": intent.target.policy_version,
+                "recovery_deadline": instant(deadline),
+            },
+        },
+    }
+    preimage = source_signing_bytes(UntrustedSource.model_validate(value))
+    signature = signer.sign(preimage)
+    authorization["signature"] = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    signed = UntrustedSource.model_validate(value)
+    return canonical_source(signed), payload_digest(signed)
+
+
+def delivery_request(intent, reference, operation):
+    from connect_automate.lead_intake.custody_protocol import (
+        ResumeRequest,
+        UploadRequest,
+        canonical_request,
+        parse_untrusted_request,
+    )
+
+    scope, _ = parts(intent)
+    model = UploadRequest if operation == "upload" else ResumeRequest
+    request = model.model_validate(
+        {
+            "schema_version": "1.0",
+            "operation": operation,
+            "handoff_id": str(intent.handoff_id),
+            "job_id": str(reference.job_id),
+            "control_id": str(reference.control_id),
+            "scope": scope,
+            "enrolled_machine_id": str(intent.target.enrolled_machine_id),
+            "proof_reference": str(intent.target.proof_reference),
+            "expected_fence_generation": reference.fence_generation,
+            "payload": {
+                "capture": {
+                    "snapshot_id": str(reference.snapshot_id),
+                    "captured_at": instant(reference.captured_at),
+                    "recovery_deadline": instant(reference.recovery_deadline),
+                    "artifact_size": reference.artifact_size,
+                    "envelope_sha256": reference.envelope_sha256,
+                    "payload_digest": reference.payload_digest,
+                },
+            },
+        }
+    )
+    return parse_untrusted_request(canonical_request(request))
+
+
+@pytest.fixture
+def receiver(tmp_path, monkeypatch):
+    if os.environ.get("EW_V1D_RECEIVER_PROOF") != "1":
+        pytest.skip("requires the pinned V1c receiver checkout in PYTHONPATH")
+
+    import connect_automate
+
+    root = Path(connect_automate.__file__).resolve().parents[2]
+    pin = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert pin == RECEIVER_PIN
+    monkeypatch.syspath_prepend(str(root / "tests"))
+
+    from connect_automate import connect
+    from connect_automate.automate import AdapterRegistry, PackRuntime
+    from connect_automate.automate.store import WorkflowStore
+    from connect_automate.lead_intake.auth import SourceTrustSnapshot
+    from connect_automate.lead_intake.custody_handoff import _CustodyHandoff
+    from connect_automate.lead_intake.custody_store import SourceCustodyStore
+    from connect_automate.lead_intake.form_record import _LeadStore
+    from connect_automate.lead_intake.source import MAX_SOURCE_BYTES
+    from connect_automate.lead_intake.source_store import SourceStore
+    from test_automate_runtime import NOW as PACK_NOW
+    from test_automate_runtime import (
+        PACK_ID,
+        SUBJECT,
+        _envelope,
+        _grant_bytes,
+        _licensed_host,
+        _pack_keys,
+    )
+    from test_lead_receipt_vocabulary import workflow
+
+    route = {
+        "provider_app_id": "connect-automate",
+        "provider_instance_id": str(uuid4()),
+        "provider_app_version": "0.1.0",
+        "capability_id": "lead.source.custody",
+        "capability_version": "1.0",
+        "pack_id": PACK_ID,
+        "pack_version": 1,
+        "binding": "inbox",
+    }
+    capability = connect.DiscoveredCapability(
+        protocol_version=2,
+        base_url="http://127.0.0.1:1/",
+        token="fixture-only",
+        app_id=route["provider_app_id"],
+        app_name="Synthetic receiver",
+        app_version=route["provider_app_version"],
+        instance_id=route["provider_instance_id"],
+        capability_id=route["capability_id"],
+        capability_version=route["capability_version"],
+        action_label="Receive synthetic lead",
+        action_description="In-process proof",
+        accepts=(connect.AcceptedArtifactType(MEDIA_TYPE, MAX_SOURCE_BYTES),),
+        produces=(MEDIA_TYPE,),
+        parameters=(),
+        external_effects=False,
+        confirmation_required=False,
+    )
+    target = target_for(hashlib.sha256(canonical(route)).hexdigest())
+    sender = tmp_path / "sender"
+    sender.mkdir(mode=0o700)
+    monkeypatch.setenv("STATE_DIRECTORY", str(sender / "config-state"))
+    runtime, fire_id = queue_body(sender, target)
+    private = tmp_path / "receiver"
+    private.mkdir(mode=0o700)
+    if os.name == "nt":
+        from connect_automate.connect_windows import _protect_windows_directory
+
+        _protect_windows_directory(private)
+
+    signer = Ed25519PrivateKey.generate()
+    key_id = uuid4()
+    publisher = Ed25519PrivateKey.generate()
+    grant = Ed25519PrivateKey.generate()
+    pack_bytes = _envelope(
+        publisher,
+        canonical(
+            {"format_version": 2, "pack_id": PACK_ID, "pack_version": 1, "workflow": workflow()}
+        ),
+    )
+    grant_bytes = _grant_bytes(grant)
+    host = _licensed_host(private)
+    scope_fields = {
+        "host_id": str(target.host_id),
+        "organization_id": str(target.organization_id),
+    }
+    namespace = str(target.namespace_id)
+    owner_id = str(uuid4())
+    now = datetime.now(UTC)
+
+    def open_receiver(*, initialize=False):
+        source = SourceStore(private / "custody.sqlite3", private_root=private, **scope_fields)
+        leads = _LeadStore(
+            private / "leads.sqlite3", private_root=private, owner_id=owner_id, **scope_fields
+        )
+        store = WorkflowStore(private / "workflow.sqlite3")
+        if initialize:
+            source.initialize(
+                SourceTrustSnapshot.model_validate(
+                    {
+                        **scope_fields,
+                        "version": "1.0",
+                        "generation": 1,
+                        "key_grants": [
+                            {
+                                "key_id": str(key_id),
+                                "namespace_id": namespace,
+                                "public_key": signer.public_key().public_bytes_raw(),
+                                "status": "active",
+                                "valid_from": instant(now - timedelta(minutes=1)),
+                                "valid_until": instant(now + timedelta(minutes=5)),
+                                "mailboxes": [["gmail", "gmail-default", MAILBOX_IDENTITY_KEY]],
+                                "retention_policies": [
+                                    [str(target.policy_id), target.policy_version]
+                                ],
+                            }
+                        ],
+                        "retention_policies": [
+                            {
+                                "policy_id": str(target.policy_id),
+                                "policy_version": target.policy_version,
+                                "max_recovery_seconds": 3600,
+                            }
+                        ],
+                    }
+                )
+            )
+            leads.initialize()
+            store.initialize()
+
+        def clock():
+            return datetime.now(UTC)
+
+        pack = PackRuntime.load(
+            pack_bytes,
+            grant_bytes=grant_bytes,
+            store=store,
+            host=host,
+            registry=AdapterRegistry.with_defaults(),
+            publisher_keys=_pack_keys(publisher),
+            grant_keys=_pack_keys(grant),
+            subject=SUBJECT,
+            now=PACK_NOW,
+            event_bindings={
+                "inbox": {
+                    "source_kind": "lead.source.received",
+                    "source_id": namespace,
+                    "scope": canonical({**scope_fields, "namespace_id": namespace}).decode(),
+                },
+            },
+        )
+        custody = SourceCustodyStore(
+            source,
+            expected_incarnation=source.read_incarnation(),
+            max_handoffs=2,
+            max_mutation_records=8,
+            max_reservation_seconds=120,
+            clock=clock,
+        )
+        handoff = _CustodyHandoff(
+            runtime=pack,
+            custody=custody,
+            route=route,
+            enrolled_machine_id=str(target.enrolled_machine_id),
+            clock=clock,
+            leads=leads,
+        )
+        return handoff, store, leads
+
+    return runtime, fire_id, sender, capability, signer, key_id, open_receiver
+
+
+def completed_job(job, payload):
+    stamp = instant(datetime.now(UTC))
+    return httpx.Response(
+        200,
+        json={
+            "protocol_version": 2,
+            "job_id": job.job_id,
+            "capability": {"id": job.capability_id, "version": job.capability_version},
+            "provider": {"app_id": job.provider_app_id, "instance_id": job.provider_instance_id},
+            "status": "completed",
+            "created_at": stamp,
+            "updated_at": stamp,
+            "input_artifacts": [job.artifact.public_dict()],
+            "result": {
+                "outputs": [
+                    {
+                        "artifact_id": str(uuid4()),
+                        "media_type": MEDIA_TYPE,
+                        "display_name": "receipt.json",
+                        "byte_size": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                        "payload_base64": base64.b64encode(payload).decode("ascii"),
+                    }
+                ]
+            },
+        },
+    )
+
+
+def completion(job, result):
+    receipt = result.source_receipt
+    assert result.lead.organization_id == receipt.organization_id
+    return LeadDeliveryReceipt(
+        job_id=UUID(job.job_id),
+        organization_id=UUID(receipt.organization_id),
+        event_id=UUID(receipt.event_id),
+        payload_digest=receipt.payload_digest,
+        lead_id=UUID(result.lead.lead_id),
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scenario", ["ack", "lost-ack", "lost-ack-then-unavailable"])
+def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenario):
+    from connect_automate import connect
+    from connect_automate.lead_intake.custody_protocol import (
+        StatusRequest,
+        canonical_request,
+        canonical_status_result_v1_2,
+        parse_untrusted_status_result_v1_2,
+    )
+
+    lost_ack = scenario != "ack"
+    lookups = []
+
+    runtime, fire_id, sender, capability, signer, key_id, open_receiver = receiver
+    read, requests, streams = capture
+    sign, public = signing
+    signed_wire = sign(wire_message())
+    first_handoff, _, _ = open_receiver(initialize=True)
+    observed_jobs = []
+    receiver_results = []
+    recovery_results = []
+    prepares = []
+
+    class Adapter:
+        def __init__(self, handoff, *, reopened=False):
+            self.handoff = handoff
+            self.reopened = reopened
+
+        def prepare(self, intent, remaining):
+            assert not self.reopened
+            remaining()
+            self.prepared = prepare_request(intent, self.handoff.route)
+            expires = instant(intent.created_at + timedelta(minutes=1))
+            facts = self.handoff.custody.register_intent(
+                self.prepared, reservation_expires_at=expires
+            )
+            prepares.append(facts.handoff_id)
+            self.reservation = LeadReservation(
+                intent, facts.fence_generation, datetime.fromisoformat(expires)
+            )
+            return self.reservation
+
+        def observe(self, reservation, remaining):
+            remaining()
+            data = self.prepared.model_dump() | {
+                "operation": "status",
+                "payload": {"capture": None},
+                "expected_fence_generation": reservation.fence_generation,
+            }
+            facts = self.handoff.custody.observe_status(request=StatusRequest.model_validate(data))
+            assert facts is not None and not facts.custody.closed
+            assert facts.custody.capture is None
+            assert facts.custody.fence_generation == reservation.fence_generation
+            return reservation
+
+        def capture(self, intent, remaining):
+            assert not self.reopened
+            assert runtime.store.lead_capture_intent(fire_id) == (intent, True)
+            message = read(_Response(_body(signed_wire)), remaining_timeout=remaining)
+            form = verify_lead_form(
+                message,
+                message_id=intent.physical_message_id,
+                expected_sender=intent.rule.sender,
+                signing_domain=FIXTURE["signing_domain"],
+                signing_selector=FIXTURE["signing_selector"],
+                resolve_txt=FixtureResolver(public),
+                remaining_timeout=remaining,
+            )
+            assert form.body == BODY
+            snapshot_id = uuid4()
+            captured = datetime.now(UTC).replace(microsecond=0)
+            deadline = captured + timedelta(minutes=2)
+            raw, digest = signed_source(
+                intent, form, signer, key_id, snapshot_id, captured, deadline
+            )
+            reference, job = LeadUploadReference.prepare(
+                capability,
+                self.reservation,
+                raw,
+                snapshot_id=snapshot_id,
+                captured_at=captured,
+                recovery_deadline=deadline,
+                payload_digest=digest,
+            )
+            runtime.store.record_lead_upload(fire_id, reference)
+            assert Store(runtime.store.path).lead_delivery(fire_id) == (reference, None)
+            observed_jobs.append(job.request_json)
+            request = delivery_request(intent, reference, "upload")
+
+            def receive(post):
+                assert post.method == "POST" and post.url.path == "/v2/jobs"
+                header = ("Content-Type: " + post.headers["content-type"] + "\r\n\r\n").encode()
+                parts = BytesParser(policy=policy.default).parsebytes(header + post.content)
+                metadata, artifact = parts.iter_parts()
+                received = connect.restore_persisted_capability_job(
+                    capability, metadata.get_payload(decode=True)
+                )
+                assert received == job
+                content = artifact.get_payload(decode=True)
+                assert hashlib.sha256(content).hexdigest() == reference.envelope_sha256
+                self.handoff.custody.bind_upload(request)
+                result = self.handoff.submit(request=request, raw_source_bytes=content)
+                assert result.status == "completed"
+                receiver_results.append(result)
+                if lost_ack:
+                    raise httpx.ReadTimeout("synthetic lost reply after lead commit")
+                return self.job_status(received, request)
+
+            remaining()
+            with httpx.Client(transport=httpx.MockTransport(receive)) as transport:
+                try:
+                    update = connect.ConnectV2Client(capability, client=transport).submit(job, raw)
+                except connect.ConnectError as exc:
+                    assert lost_ack and exc.retryable and exc.code == "PROVIDER_UNAVAILABLE"
+                    raise LeadCaptureUnavailable("upload outcome unknown") from None
+            return self.resolve(
+                job, update, delivery_request(intent, reference, "resume"), remaining
+            )
+
+        def job_status(self, job, request):
+            status = StatusRequest.model_validate(request.model_dump() | {"operation": "status"})
+            result = self.handoff.status_v1_2(request=status)
+            return completed_job(job, canonical_status_result_v1_2(result))
+
+        def recover(self, intent, reference, remaining):
+            assert self.reopened
+            remaining()
+            job = reference.restore(capability)
+            observed_jobs.append(job.request_json)
+            request = delivery_request(intent, reference, "resume")
+
+            def observe_job(get):
+                assert get.method == "GET" and get.url.path == f"/v2/jobs/{job.job_id}"
+                lookups.append(job.job_id)
+                if scenario == "lost-ack-then-unavailable" and len(lookups) == 1:
+                    raise httpx.ReadTimeout("synthetic status unavailable")
+                # The fixture transport resolves the actual durable receiver operation by id.
+                with closing(sqlite_connect(self.handoff.custody._store.path)) as db:
+                    row = db.execute(
+                        "SELECT request FROM source_handoff_operations WHERE job_id = ?",
+                        (job.job_id,),
+                    ).fetchone()
+                assert row[0].encode() == canonical_request(
+                    delivery_request(intent, reference, "upload")
+                )
+                return self.job_status(job, request)
+
+            with httpx.Client(transport=httpx.MockTransport(observe_job)) as transport:
+                try:
+                    update = connect.ConnectV2Client(capability, client=transport).get(job)
+                except connect.ConnectError as exc:
+                    assert exc.retryable and exc.code == "PROVIDER_UNAVAILABLE"
+                    raise LeadCaptureUnavailable("status unavailable") from None
+            return self.resolve(job, update, request, remaining)
+
+        def resolve(self, job, update, request, remaining):
+            status = parse_untrusted_status_result_v1_2(update.result.outputs[0].payload)
+            assert status.status == "resolved" and status.capture_phase == "custodied"
+            assert status.capture == request.payload.capture and status.scope == request.scope
+            remaining()
+            result = self.handoff.recover(request=request)
+            assert result.status == "completed" and result.source_receipt == status.source_receipt
+            recovery_results.append(result)
+            return completion(job, result)
+
+    engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=Adapter(first_handoff))
+    (original,) = receiver_results
+    first_ref, acked = runtime.store.lead_delivery(fire_id)
+    assert acked == (None if lost_ack else original.lead.lead_id)
+    assert len(prepares) == len(requests) == len(streams) == 1
+    runtime.store = Store(runtime.store.path)
+    reopened, workflow, leads = open_receiver()
+
+    with workflow.read_connection() as db:
+        assert db.execute("SELECT count(*) FROM workflow_event_receipts").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
+    intent, _ = runtime.store.lead_capture_intent(fire_id)
+    request = delivery_request(intent, first_ref, "resume")
+    assert (
+        reopened.custody.observe(
+            handoff_id=prepares[0],
+            scope=request.scope,
+            enrolled_machine_id=reopened.enrolled_machine_id,
+            capture=request.payload.capture,
+        ).receipt
+        is not None
+    )
+    record = leads.read(original.lead.lead_id)
+    assert record.reference == original.lead and record.source_receipt == original.source_receipt
+    assert record.review_state == "NEEDS_REVIEW"
+    assert record.fields.model_dump() == {
+        "name": "Zoë Example",
+        "email": "lead@example.test",
+        "message": BODY.split(b"Message: ", 1)[1].decode(),
+    }
+    assert record.binding.part_sha256 == hashlib.sha256(BODY).hexdigest()
+
+    if scenario == "lost-ack-then-unavailable":
+        engine_api._dispatch_automation_fires(
+            runtime, limit=1, lead_capture=Adapter(reopened, reopened=True)
+        )
+        assert runtime.store.lead_delivery(fire_id) == (first_ref, None)
+        assert runtime.store.automation_fire(fire_id).state == "pending_dispatch"
+        assert recovery_results == []
+
+    for _ in range(2):
+        engine_api._dispatch_automation_fires(
+            runtime, limit=1, lead_capture=Adapter(reopened, reopened=True)
+        )
+
+    assert recovery_results == [original]
+    expected_gets = int(lost_ack) + int(scenario == "lost-ack-then-unavailable")
+    assert lookups == [str(first_ref.job_id)] * expected_gets
+    assert observed_jobs == [observed_jobs[0]] * (1 + expected_gets)
+    assert runtime.store.automation_fire(fire_id).state == "completed"
+    assert len(runtime.store.automation_fire_attempts(fire_id)) == 1
+    assert len(prepares) == len(requests) == len(streams) == len(receiver_results) == 1
+    assert runtime.store.lead_delivery(fire_id) == (first_ref, original.lead.lead_id)
+    assert (
+        runtime.store.automation_fires_in_states(("pending_dispatch",), include_lead_body=True)
+        == ()
+    )
+    with workflow.read_connection() as db:
+        assert db.execute("SELECT count(*) FROM workflow_event_receipts").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM workflow_records").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
+    with closing(sqlite_connect(leads.path)) as db:
+        assert db.execute("SELECT lead_id FROM leads").fetchall() == [(original.lead.lead_id,)]
+    for path in sender.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert b"lead@example.test" not in data
+            assert BODY not in data
+            assert base64.b64encode(BODY) not in data
+            assert signed_wire not in data
+    print(f"V1d signed delivery ack_lost={lost_ack} captures=1 uploads=1 leads=1 same_lead=true")
+
+
+@pytest.fixture
+def queued_upload(tmp_path, monkeypatch):
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path / "config-state"))
+    runtime, fire_id = queue_body(tmp_path)
+    store = runtime.store
+    fire = store.automation_fire(fire_id)
+    intent, _ = store.lead_capture_intent(fire_id)
+    now = datetime.now(UTC)
+    reservation = LeadReservation(intent, 1, now + timedelta(minutes=1))
+    reference = LeadUploadReference(
+        handoff_id=intent.handoff_id,
+        job_id=uuid4(),
+        control_id=uuid4(),
+        fence_generation=1,
+        snapshot_id=uuid4(),
+        captured_at=now,
+        recovery_deadline=now + timedelta(minutes=2),
+        artifact_size=1,
+        envelope_sha256="a" * 64,
+        payload_digest="b" * 64,
+    )
+    receipt = LeadDeliveryReceipt(
+        job_id=reference.job_id,
+        organization_id=intent.target.organization_id,
+        event_id=intent.receiver_event_id,
+        payload_digest=reference.payload_digest,
+        lead_id=uuid4(),
+    )
+
+    def start():
+        store.begin_lead_capture(fire, reservation, current_time=lambda: datetime.now(UTC))
+
+    return runtime, fire, start, reference, receipt
+
+
+def test_upload_requires_original_claim_and_frozen_reference(queued_upload):
+    runtime, fire, start, ref, receipt = queued_upload
+    store = runtime.store
+    key = fire.fire_id
+    with pytest.raises(LeadCaptureUnavailable, match="committed capture"):
+        store.record_lead_upload(key, ref)
+    start()
+    for field, value in [("fence_generation", 2), ("handoff_id", uuid4())]:
+        with pytest.raises(LeadCaptureUnavailable, match="committed capture"):
+            store.record_lead_upload(key, ref.model_copy(update={field: value}))
+    with pytest.raises(LeadCaptureUnavailable, match="no committed upload"):
+        store.complete_lead_delivery(key, receipt)
+    assert store.lead_delivery(key) is None
+    assert store.automation_fires_in_states(("pending_dispatch",), include_lead_body=True) == ()
+    no_retry = SimpleNamespace(recover=lambda *_: pytest.fail("unexpected recovery"))
+    engine_api._dispatch_reserved_lead(runtime, fire, no_retry, 0)
+    store.record_lead_upload(key, ref)
+    Store(store.path).record_lead_upload(key, ref)
+    with pytest.raises(LeadCaptureUnavailable, match="committed capture"):
+        store.record_lead_upload(key, ref.model_copy(update={"job_id": uuid4()}))
+    assert store.lead_delivery(key) == (ref, None)
+    assert store.automation_fires_in_states(("pending_dispatch",)) == ()
+    assert store.automation_fires_in_states(("pending_dispatch",), include_lead_body=True) == (
+        fire,
+    )
+
+
+def test_upload_metadata_only(queued_upload):
+    runtime, fire, start, ref, receipt = queued_upload
+    start()
+    for size in [0, -1, False, "", 2097153]:
+        with pytest.raises(ValidationError):
+            runtime.store.record_lead_upload(
+                fire.fire_id, ref.model_copy(update={"artifact_size": size})
+            )
+    for size in [1, 2097152]:
+        assert LeadUploadReference.model_validate(ref.model_dump() | {"artifact_size": size})
+    for model in (ref, receipt):
+        fields = model.model_dump()
+        for patch in [{"body": BODY}, {"job_id": UUID(int=0)}, {"payload_digest": "bad"}]:
+            with pytest.raises(ValidationError):
+                type(model).model_validate(fields | patch)
+        del fields["job_id"]
+        with pytest.raises(ValidationError):
+            type(model).model_validate(fields)
+    assert runtime.store.lead_delivery(fire.fire_id) is None
+    runtime.store.record_lead_upload(fire.fire_id, ref)
+    with pytest.raises(ValidationError):
+        runtime.store.complete_lead_delivery(
+            fire.fire_id, receipt.model_copy(update={"lead_id": UUID(int=0)})
+        )
+    assert runtime.store.lead_delivery(fire.fire_id) == (ref, None)
+
+
+def test_storage_refuses_malformed_metadata(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    encoded = ref.model_dump_json().encode()
+    with runtime.store.connection() as db:
+        for blob, lead in [
+            (encoded.decode(), None),
+            (b"0", None),
+            (b'"' + b"x" * 1023 + b'"', None),
+            (b"xx", None),
+            (encoded, "x"),
+        ]:
+            with pytest.raises(IntegrityError, match="CHECK constraint"):
+                db.execute(
+                    "INSERT INTO lead_delivery_uploads VALUES (?, ?, ?)",
+                    (fire.fire_id, blob, lead),
+                )
+        with pytest.raises(IntegrityError, match="FOREIGN KEY"):
+            db.execute(
+                "INSERT INTO lead_delivery_uploads VALUES (?, ?, NULL)", (str(uuid4()), encoded)
+            )
+    assert runtime.store.lead_delivery(fire.fire_id) is None
+
+
+@pytest.mark.parametrize("field", ["job_id", "organization_id", "event_id", "payload_digest"])
+def test_unrelated_receipt_leaves_upload_pending(queued_upload, field):
+    runtime, fire, start, ref, receipt = queued_upload
+    start()
+    runtime.store.record_lead_upload(fire.fire_id, ref)
+    value = "c" * 64 if field == "payload_digest" else uuid4()
+    with pytest.raises(LeadCaptureUnavailable, match="does not match"):
+        runtime.store.complete_lead_delivery(
+            fire.fire_id, receipt.model_copy(update={field: value})
+        )
+    assert runtime.store.lead_delivery(fire.fire_id) == (ref, None)
+    assert runtime.store.automation_fire(fire.fire_id) == fire
+
+
+def test_completion_cannot_overwrite_intervening_transition(queued_upload):
+    runtime, fire, start, ref, receipt = queued_upload
+    start()
+    store = runtime.store
+    store.record_lead_upload(fire.fire_id, ref)
+    changed = store.transition_automation_fire(
+        fire_id=fire.fire_id,
+        expected_state="pending_dispatch",
+        expected_version=fire.state_version,
+        next_state="manual_review",
+    )
+    with pytest.raises(LeadCaptureUnavailable, match="no longer pending"):
+        Store(store.path).complete_lead_delivery(fire.fire_id, receipt)
+    assert changed.source_kind == "message_body"
+    assert store.automation_fire(fire.fire_id) == changed
+    assert store.lead_delivery(fire.fire_id) == (ref, None)
+
+
+def test_competing_completions_preserve_first_lead(queued_upload, monkeypatch):
+    runtime, fire, start, ref, receipt = queued_upload
+    start()
+    store = runtime.store
+    key = fire.fire_id
+    store.record_lead_upload(key, ref)
+    monkeypatch.setattr(
+        engine_api,
+        "config_admission_snapshot",
+        lambda *_: pytest.fail("recovery must not start a new sender selection"),
+    )
+    unavailable = SimpleNamespace(recover=lambda *_: None)
+    engine_api._dispatch_reserved_lead(runtime, fire, unavailable, 0)
+    assert store.lead_delivery(key) == (ref, None)
+    assert store.automation_fire(key) == fire
+
+    def finish(candidate):
+        try:
+            Store(store.path).complete_lead_delivery(key, candidate)
+        except LeadCaptureUnavailable as exc:
+            assert "conflicts" in str(exc)
+            return None
+        return candidate
+
+    contenders = [receipt, receipt.model_copy(update={"lead_id": uuid4()})]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(finish, contenders))
+    (winner,) = [result for result in results if result is not None]
+    store.complete_lead_delivery(key, winner)
+    no_retry = SimpleNamespace(recover=lambda *_: pytest.fail("unexpected recovery"))
+    engine_api._dispatch_reserved_lead(runtime, fire, no_retry, 0)
+    assert store.lead_delivery(key) == (ref, str(winner.lead_id))
+    completed = store.automation_fire(key)
+    assert completed.state == "completed" and completed.state_version == fire.state_version + 1
