@@ -5437,8 +5437,6 @@ def _dispatch_reserved_lead(
     if queued is None:
         return
     intent, started = queued
-    if started:
-        return
 
     def remaining() -> float:
         value = _remaining_automation_dispatch_seconds(deadline)
@@ -5451,6 +5449,15 @@ def _dispatch_reserved_lead(
             raise LeadCaptureUnavailable("lead sender is no longer selected")
 
     try:
+        if started:
+            delivery = runtime.store.lead_delivery(fire.fire_id)
+            if delivery is None or delivery[1] is not None:
+                return
+            receipt = adapter.recover(intent, delivery[0], remaining)
+            if receipt is not None:
+                runtime.store.complete_lead_delivery(fire.fire_id, receipt)
+            return
+
         require_selected_sender()
         runtime.store.require_lead_capture_source(fire, intent)
         reservation = adapter.prepare(intent, remaining)
@@ -5482,7 +5489,9 @@ def _dispatch_reserved_lead(
                 fire, reservation, current_time=capture_start_time
             )
             remaining_reserved()
-            adapter.capture(intent, remaining_reserved)
+            receipt = adapter.capture(intent, remaining_reserved)
+            if receipt is not None:
+                runtime.store.complete_lead_delivery(fire.fire_id, receipt)
     except (ConfigAdmissionUnavailableError, LeadCaptureUnavailable, OperationLockBusy):
         return
 

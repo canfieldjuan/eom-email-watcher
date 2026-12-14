@@ -36,7 +36,9 @@ from .automation.lead_capture import (
     LeadCaptureIntent,
     LeadCaptureTarget,
     LeadCaptureUnavailable,
+    LeadDeliveryReceipt,
     LeadReservation,
+    LeadUploadReference,
 )
 from .automation.rules import (
     MAX_AUTOMATION_ATTACHMENTS,
@@ -167,14 +169,19 @@ _AUTOMATION_FAILURE_RETRY_KINDS = {
 }
 
 
+_FIRE_SELECT = """SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
+    LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id"""
+_FIRE_BY_ID = _FIRE_SELECT + " WHERE f.fire_id = ?"
+
+
 def _automation_fire_retry_row(db: sqlite3.Connection, fire_id: str) -> sqlite3.Row | None:
     return db.execute(
-        """SELECT f.*, j.status AS linked_status, j.error_code AS linked_error_code,
+        f"""SELECT f.*, j.status AS linked_status, j.error_code AS linked_error_code,
             j.error_retryable AS linked_retryable,
             d.highest_provider_state AS linked_highest_provider_state,
             d.capability_authority_known AS linked_authority_known,
             d.capability_external_effects AS linked_external_effects
-        FROM automation_fires AS f
+        FROM ({_FIRE_SELECT}) AS f
         JOIN connect_attachment_jobs AS j ON j.job_id = f.job_id
         JOIN connect_job_dispatch AS d ON d.job_id = j.job_id
         WHERE f.fire_id = ?""",
@@ -820,6 +827,13 @@ WHEN NEW.fire_id <> OLD.fire_id OR NEW.intent_json <> OLD.intent_json
 BEGIN
     SELECT RAISE(ABORT, 'lead capture intent is immutable after start');
 END;
+CREATE TABLE IF NOT EXISTS lead_delivery_uploads (
+    fire_id TEXT PRIMARY KEY REFERENCES lead_capture_intents(fire_id) ON DELETE CASCADE,
+    reference_json BLOB NOT NULL CHECK (typeof(reference_json) = 'blob'
+        AND length(reference_json) BETWEEN 2 AND 1024
+        AND json_valid(CAST(reference_json AS TEXT))),
+    lead_id TEXT CHECK (length(lead_id) = 36)
+);
 CREATE TRIGGER IF NOT EXISTS automation_fires_delete_lead_intent
 AFTER DELETE ON automation_fires
 BEGIN
@@ -1762,9 +1776,7 @@ def _automation_run(row: sqlite3.Row) -> AutomationRun:
     return AutomationRun(**dict(row))
 
 
-def _automation_fire(
-    row: sqlite3.Row, *, source_kind: Literal["attachment", "message_body"] = "attachment"
-) -> AutomationFire:
+def _automation_fire(row: sqlite3.Row) -> AutomationFire:
     prepared = row["prepared_identity_json"]
     return AutomationFire(
         fire_id=str(row["fire_id"]),
@@ -1786,7 +1798,7 @@ def _automation_fire(
         authorized_pending_seconds=int(row["authorized_pending_seconds"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
-        source_kind=source_kind,
+        source_kind="message_body" if row["lead_fire_id"] is not None else "attachment",
     )
 
 
@@ -9101,17 +9113,10 @@ class Store:
     def automation_fires_for_message(self, message_id: str) -> list[AutomationFire]:
         with self.connection() as db:
             rows = db.execute(
-                """SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
-                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
-                WHERE f.message_id = ? ORDER BY f.created_at, f.fire_id""",
+                _FIRE_SELECT + " WHERE f.message_id = ? ORDER BY f.created_at, f.fire_id",
                 (message_id,),
             ).fetchall()
-        return [
-            _automation_fire(
-                row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
-            )
-            for row in rows
-        ]
+        return [_automation_fire(row) for row in rows]
 
     def automation_fire_attempts(self, fire_id: str) -> list[AutomationFireAttempt]:
         with self.connection() as db:
@@ -9124,17 +9129,10 @@ class Store:
 
     def automation_fire(self, fire_id: str) -> AutomationFire | None:
         with self.connection() as db:
-            row = db.execute(
-                """SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
-                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
-                WHERE f.fire_id = ?""",
-                (fire_id,),
-            ).fetchone()
+            row = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
         if row is None:
             return None
-        return _automation_fire(
-            row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
-        )
+        return _automation_fire(row)
 
     def automation_fires_in_states(
         self,
@@ -9154,19 +9152,17 @@ class Store:
         placeholders = ",".join("?" for _ in normalized)
         with self.connection() as db:
             rows = db.execute(
-                f"""SELECT f.*, lead.fire_id AS lead_fire_id FROM automation_fires AS f
-                LEFT JOIN lead_capture_intents AS lead ON lead.fire_id = f.fire_id
+                f"""{_FIRE_SELECT}
+                LEFT JOIN lead_delivery_uploads AS upload ON upload.fire_id = f.fire_id
                 WHERE f.state IN ({placeholders})
-                  AND (lead.fire_id IS NULL OR (? AND lead.capture_started_at IS NULL))
+                  AND (lead.fire_id IS NULL OR (? AND (
+                      lead.capture_started_at IS NULL
+                      OR upload.fire_id IS NOT NULL
+                  )))
                 ORDER BY f.updated_at, f.fire_id LIMIT ?""",
                 (*normalized, include_lead_body, limit),
             ).fetchall()
-        return tuple(
-            _automation_fire(
-                row, source_kind="message_body" if row["lead_fire_id"] is not None else "attachment"
-            )
-            for row in rows
-        )
+        return tuple(_automation_fire(row) for row in rows)
 
     def admit_lead_body(
         self,
@@ -9313,6 +9309,77 @@ class Store:
             if changed.rowcount != 1:
                 raise LeadCaptureUnavailable("lead capture start could not be recorded")
 
+    def record_lead_upload(self, fire_id: str, reference: LeadUploadReference) -> None:
+        """Freeze the upload identity after capture start and before transport."""
+        reference = LeadUploadReference.model_validate(reference)
+        encoded = reference.model_dump_json().encode()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """INSERT INTO lead_delivery_uploads (fire_id, reference_json)
+                SELECT fire_id, ? FROM lead_capture_intents
+                WHERE fire_id = ? AND fence_generation = ?
+                  AND json_extract(CAST(intent_json AS TEXT), '$.handoff_id') = ?
+                ON CONFLICT (fire_id) DO NOTHING""",
+                (encoded, fire_id, reference.fence_generation, str(reference.handoff_id)),
+            )
+            row = db.execute(
+                "SELECT reference_json FROM lead_delivery_uploads WHERE fire_id = ?", (fire_id,)
+            ).fetchone()
+            if row is None or row["reference_json"] != encoded:
+                raise LeadCaptureUnavailable("lead upload does not match the committed capture")
+
+    def lead_delivery(self, fire_id: str) -> tuple[LeadUploadReference, str | None] | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT reference_json, lead_id FROM lead_delivery_uploads WHERE fire_id = ?",
+                (fire_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return LeadUploadReference.model_validate_json(row["reference_json"]), row["lead_id"]
+
+    def complete_lead_delivery(self, fire_id: str, receipt: LeadDeliveryReceipt) -> None:
+        """Bind the acknowledgement and finish the original fire in one transaction."""
+        receipt = LeadDeliveryReceipt.model_validate(receipt)
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT intent_json, reference_json, lead_id
+                FROM lead_capture_intents JOIN lead_delivery_uploads USING (fire_id)
+                WHERE fire_id = ?""",
+                (fire_id,),
+            ).fetchone()
+            if row is None:
+                raise LeadCaptureUnavailable("lead completion has no committed upload")
+            intent = LeadCaptureIntent.model_validate_json(row["intent_json"])
+            upload = LeadUploadReference.model_validate_json(row["reference_json"])
+            if (
+                receipt.job_id != upload.job_id
+                or receipt.organization_id != intent.target.organization_id
+                or receipt.event_id != intent.receiver_event_id
+                or receipt.payload_digest != upload.payload_digest
+            ):
+                raise LeadCaptureUnavailable("lead completion does not match the pending upload")
+            lead_id = str(receipt.lead_id)
+            if row["lead_id"] is not None:
+                if row["lead_id"] != lead_id:
+                    raise LeadCaptureUnavailable("lead completion conflicts with prior receipt")
+                return
+            changed = db.execute(
+                """UPDATE automation_fires
+                SET state = 'completed', state_version = state_version + 1,
+                    reason = 'lead_received', pending_since = NULL, updated_at = ?
+                WHERE fire_id = ? AND state = 'pending_dispatch'""",
+                (datetime.now(UTC).isoformat(), fire_id),
+            )
+            if changed.rowcount != 1:
+                raise LeadCaptureUnavailable("lead fire is no longer pending")
+            db.execute(
+                "UPDATE lead_delivery_uploads SET lead_id = ? WHERE fire_id = ?",
+                (lead_id, fire_id),
+            )
+
     def automation_rule_selection(
         self, rule_id: str, version: int
     ) -> connect.DiscoveredCapability | None:
@@ -9416,9 +9483,7 @@ class Store:
         stamp = observed_at.isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            row = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
             if row is None:
                 raise KeyError(fire_id)
             current = _automation_fire(row)
@@ -9512,9 +9577,7 @@ class Store:
                       )""",
                     (next_job_id, next_job_id),
                 )
-            updated = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            updated = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
         if updated is None:
             raise RuntimeError("Automation fire disappeared after transition")
         return _automation_fire(updated)
@@ -9536,9 +9599,7 @@ class Store:
         stamp = observed_at.isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            row = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
             if row is None:
                 raise KeyError(fire_id)
             current = _automation_fire(row)
@@ -9572,9 +9633,7 @@ class Store:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("Automation confirmation lost its expected-state race")
-            updated = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            updated = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
         if updated is None:
             raise RuntimeError("Automation fire disappeared after confirmation")
         return _automation_fire(updated)
@@ -9593,9 +9652,9 @@ class Store:
     def automation_fires_linked_to_job(self, job_id: str) -> tuple[AutomationFire, ...]:
         with self.connection() as db:
             rows = db.execute(
-                """SELECT * FROM automation_fires
-                WHERE job_id = ? AND state IN ('submitted', 'entitlement_paused')
-                ORDER BY created_at, fire_id""",
+                f"""{_FIRE_SELECT}
+                WHERE f.job_id = ? AND f.state IN ('submitted', 'entitlement_paused')
+                ORDER BY f.created_at, f.fire_id""",
                 (job_id,),
             ).fetchall()
         return tuple(_automation_fire(row) for row in rows)
@@ -9723,9 +9782,7 @@ class Store:
         stamp = observed_at.isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            row = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
             if row is None:
                 raise KeyError(fire_id)
             current = _automation_fire(row)
@@ -9749,9 +9806,7 @@ class Store:
             )
             if cursor.rowcount != 1:
                 raise RuntimeError("Automation entitlement resume lost its expected-state race")
-            updated = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            updated = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
         if updated is None:
             raise RuntimeError("Automation fire disappeared after entitlement resume")
         return _automation_fire(updated)
@@ -9805,9 +9860,7 @@ class Store:
                 "DELETE FROM automation_fire_confirmations WHERE fire_id = ?",
                 (fire_id,),
             )
-            updated = db.execute(
-                "SELECT * FROM automation_fires WHERE fire_id = ?", (fire_id,)
-            ).fetchone()
+            updated = db.execute(_FIRE_BY_ID, (fire_id,)).fetchone()
         if updated is None:
             raise RuntimeError("Automation fire disappeared after retry")
         return _automation_fire(updated)
