@@ -79,11 +79,12 @@ def _mime_selection(
     ):
         raise LeadFormRefused(LeadFormRefusal.SENDER)
     mime_type = fields["content-type"][0]
+    parameters = {name: value.casefold() for name, value in mime_type.params.items()}
     disposition = fields[_DISPOSITION]
     if (
         fields["mime-version"][0].version != "1.0"
         or mime_type.content_type != "text/plain"
-        or dict(mime_type.params) != {"charset": "utf-8"}
+        or parameters != {"charset": "utf-8"}
         or fields["content-transfer-encoding"][0].cte != "base64"
         or disposition
         and (disposition[0].content_disposition != "inline" or disposition[0].params)
@@ -175,6 +176,10 @@ def verify_lead_form(
             raise LeadFormRefused(LeadFormRefusal.DEADLINE) from None
 
     remaining()
+    # Require the same wire line boundaries for DKIM and MIME before either parses it.
+    line_breaks = raw.count(b"\r\n")
+    if raw.count(b"\r") != line_breaks or raw.count(b"\n") != line_breaks:
+        raise LeadFormRefused(LeadFormRefusal.MIME)
     headers, separator, wire_body = raw.partition(b"\r\n\r\n")
     if not separator or len(headers) > _HEADER_LIMIT:
         raise LeadFormRefused(LeadFormRefusal.MIME)

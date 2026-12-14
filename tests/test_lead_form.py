@@ -269,6 +269,25 @@ def test_parser_disagreement_refuses_before_lookup(monkeypatch):
     assert resolver.calls == []
 
 
+@pytest.mark.parametrize("line_end", [b"\r", b"\n"], ids=["bare-cr", "bare-lf"])
+@pytest.mark.parametrize("section", ["header", "body"])
+def test_unpaired_wire_line_end_refuses_before_parsing(monkeypatch, line_end, section):
+    headers, separator, body = RAW.partition(CRLF * 2)
+    if section == "header":
+        headers = headers.replace(CRLF, line_end, 1)
+    else:
+        body = body.removesuffix(CRLF) + line_end
+
+    def fail_parse(*_args, **_kwargs):
+        pytest.fail("an unpaired line ending reached a message parser")
+
+    monkeypatch.setattr(lead_form, "_mime_selection", fail_parse)
+    monkeypatch.setattr(dkim, "DKIM", fail_parse)
+    resolver = FixtureResolver()
+    refused(LeadFormRefusal.MIME, headers + separator + body, resolver=resolver)
+    assert resolver.calls == []
+
+
 @pytest.mark.parametrize("seconds", [0, False, "", float("inf")])
 def test_invalid_budget_refuses_before_lookup(seconds, monkeypatch):
     def fail_parse(*_args):
@@ -326,6 +345,13 @@ def test_signed_inline_disposition_is_accepted(signing):
     sign, public = signing
     addressed = wire_message(extra=((b"Content-Disposition", b"inline"),))
     assert verify(sign(addressed), resolver=FixtureResolver(public)).body == BODY
+
+
+@pytest.mark.parametrize("charset", [b"UTF-8", b"Utf-8"])
+def test_signed_utf8_charset_is_case_insensitive(signing, charset):
+    sign, public = signing
+    fields = HEADERS | {b"Content-Type": b"text/plain; charset=" + charset}
+    assert verify(sign(wire_message(fields=fields)), resolver=FixtureResolver(public)).body == BODY
 
 
 def test_body_length_signature_refuses_even_with_valid_body(signing):
