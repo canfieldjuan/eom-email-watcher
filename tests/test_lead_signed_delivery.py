@@ -14,6 +14,7 @@ from email.parser import BytesParser
 from pathlib import Path
 from sqlite3 import IntegrityError
 from sqlite3 import connect as sqlite_connect
+from threading import Barrier
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -443,6 +444,10 @@ def completion(reference: LeadUploadReference, result):
         "remove-both-events",
         "remove-earlier-event",
         "remove-then-new-event",
+        "pair-duplicate",
+        "pair-independent",
+        "pair-original-first",
+        "pair-changed-first",
     ],
 )
 def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenario):
@@ -456,6 +461,7 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
     )
     from connect_automate.lead_intake.source_store import SourceAuthenticationError
 
+    paired = scenario.startswith("pair-")
     removing = scenario.startswith("remove-")
     two_events = scenario in ("remove-both-events", "remove-earlier-event", "remove-then-new-event")
     lost_ack = scenario != "ack" and not two_events
@@ -479,7 +485,8 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
     prepares = []
 
     class Adapter:
-        def __init__(self, handoff, *, reopened=False, capture_time=None):
+        def __init__(self, handoff, *, reopened=False, capture_time=None, body=BODY):
+            self.body = body
             self.capture_time = capture_time
             self.handoff = handoff
             self.reopened = reopened
@@ -514,7 +521,16 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
         def capture(self, intent, remaining):
             assert not self.reopened
             assert runtime.store.lead_capture_intent(fire_id) == (intent, True)
-            message = read(_Response(_body(signed_wire)), remaining_timeout=remaining)
+            wire = (
+                signed_wire
+                if self.body == BODY
+                else sign(wire_message(encoded=base64.b64encode(self.body)))
+            )
+            message = read(
+                _Response(_body(wire, id=intent.physical_message_id)),
+                message_id=intent.physical_message_id,
+                remaining_timeout=remaining,
+            )
             form = verify_lead_form(
                 message,
                 message_id=intent.physical_message_id,
@@ -524,7 +540,7 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 resolve_txt=FixtureResolver(public),
                 remaining_timeout=remaining,
             )
-            assert form.body == BODY
+            assert form.body == self.body
             snapshot_id = uuid4()
             captured = self.capture_time or datetime.now(UTC).replace(microsecond=0)
             deadline = captured + timedelta(minutes=2)
@@ -568,7 +584,7 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 if scenario == "remove-custody":
                     self.handoff._prepare(request, content)
                     raise httpx.ReadTimeout("stopped after custody")
-                if scenario == "remove-workflow":
+                if paired or scenario == "remove-workflow":
                     self.handoff.runtime._submit_custody_source(
                         custody=self.handoff, request=request, raw_source_bytes=content
                     )
@@ -731,6 +747,33 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
             return completion(ref, result)
 
     engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=Adapter(first_handoff))
+    if paired:
+        # Stop both deliveries at workflow commit. The retries must recover by
+        # reference through the queue, without another RAW read or upload.
+        first = runtime, fire_id
+        intent, _ = runtime.store.lead_capture_intent(fire_id)
+        other = sender / "second"
+        other.mkdir()
+        physical = intent.physical_message_id
+        if scenario == "pair-independent":
+            physical = "independent-provider-message"
+        body = (
+            BODY + b" changed"
+            if scenario in ("pair-original-first", "pair-changed-first")
+            else BODY
+        )
+        runtime, fire_id = queue_body(other, intent.target, physical_id=physical)
+        engine_api._dispatch_automation_fires(
+            runtime, limit=1, lead_capture=Adapter(first_handoff, body=body)
+        )
+        assert [row["id"] for row in requests] == [intent.physical_message_id, physical]
+        verify_paired_recovery(
+            scenario, (first, (runtime, fire_id)), body, open_receiver, Adapter, posts, lookups
+        )
+        assert len(requests) == len(streams) == len(prepares) == len(posts) == 2
+        assert_private_sender(sender, signed_wire)
+        return
+
     if removing:
         fire = runtime.store.automation_fire(fire_id)
         intent, started = runtime.store.lead_capture_intent(fire_id)
@@ -930,13 +973,7 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
     )
     record = leads.read(original.lead.lead_id)
     assert record.reference == original.lead and record.source_receipt == original.source_receipt
-    assert record.review_state == "NEEDS_REVIEW"
-    assert record.fields.model_dump() == {
-        "name": "Zoë Example",
-        "email": "lead@example.test",
-        "message": BODY.split(b"Message: ", 1)[1].decode(),
-    }
-    assert record.binding.part_sha256 == hashlib.sha256(BODY).hexdigest()
+    assert_stored_form(record, BODY)
 
     if scenario == "lost-ack-then-unavailable":
         engine_api._dispatch_automation_fires(
@@ -1465,3 +1502,95 @@ def test_rollback_disables_unstarted_capture(queued_upload):
     key = remove_message(store, fire.message_id, ref.captured_at)
     assert not removal.lead_purges(store, key)
     assert store.lead_capture_intent(fire.fire_id) == (intent, False)
+
+
+def assert_stored_form(record, body):
+    assert record.review_state == "NEEDS_REVIEW"
+    assert record.fields.model_dump() == {
+        "name": "Zoë Example",
+        "email": "lead@example.test",
+        "message": body.split(b"Message: ", 1)[1].decode(),
+    }
+    assert record.binding.part_sha256 == hashlib.sha256(body).hexdigest()
+
+
+def verify_paired_recovery(
+    scenario, deliveries, second_body, open_receiver, adapter, posts, lookups
+):
+    from connect_automate.lead_intake.form_record import LeadRecordConflict
+
+    owners = [open_receiver()[0] for _ in deliveries]
+    refs = []
+    events = set()
+    sources = []
+    for runtime, key in deliveries:
+        runtime.store = Store(runtime.store.path)
+        intent, started = runtime.store.lead_capture_intent(key)
+        ref, lead_id = runtime.store.lead_delivery(key)
+        assert started and lead_id is None
+        assert runtime.store.automation_fire(key).state == "pending_dispatch"
+        sources.append(parts(intent)[1])
+        events.add(str(intent.receiver_event_id))
+        refs.append(ref)
+    assert (sources[0] == sources[1]) is (scenario != "pair-independent")
+    assert len(events) == len(set(posts)) == 2
+    assert [str(ref.job_id) for ref in refs] == posts
+    assert refs[0].payload_digest != refs[1].payload_digest
+    with closing(sqlite_connect(owners[0].leads.path)) as db:
+        assert db.execute("SELECT count(*) FROM leads").fetchone() == (0,)
+
+    def retry(index):
+        runtime, key = deliveries[index]
+        engine_api._dispatch_automation_fires(
+            runtime, limit=1, lead_capture=adapter(owners[index], reopened=True)
+        )
+        ref, lead_id = runtime.store.lead_delivery(key)
+        assert ref == refs[index]
+        assert runtime.store.automation_fire(key).state == "completed"
+        return lead_id
+
+    if scenario == "pair-duplicate":
+        # Reach both independent lead writers before either can commit.
+        together = Barrier(2, timeout=10)
+
+        def synchronize(commit):
+            def enter(*, authorize):
+                together.wait()
+                return commit(authorize=authorize)
+
+            return enter
+
+        for owner in owners:
+            owner.leads.commit = synchronize(owner.leads.commit)
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(retry, (0, 1))
+        assert first == second
+        expected = {first: (BODY, sources[0])}
+    elif scenario == "pair-independent":
+        first, second = retry(0), retry(1)
+        assert first != second
+        expected = {first: (BODY, sources[0]), second: (BODY, sources[1])}
+    else:
+        winner, loser = (1, 0) if scenario == "pair-changed-first" else (0, 1)
+        lead_id = retry(winner)
+        original = owners[winner].leads.read(lead_id)
+        with pytest.raises(LeadRecordConflict):
+            retry(loser)
+        runtime, key = deliveries[loser]
+        assert runtime.store.lead_delivery(key) == (refs[loser], None)
+        assert runtime.store.automation_fire(key).state == "pending_dispatch"
+        assert owners[loser].leads.read(lead_id) == original
+        expected = {lead_id: ((BODY, second_body)[winner], sources[winner])}
+
+    assert sorted(lookups) == sorted(posts)
+    _, workflow, leads = open_receiver()
+    with workflow.read_connection() as db:
+        assert db.execute("SELECT count(*) FROM workflow_event_receipts").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
+    with closing(sqlite_connect(leads.path)) as db:
+        assert {row[0] for row in db.execute("SELECT lead_id FROM leads")} == set(expected)
+    for lead_id, (body, source) in expected.items():
+        record = leads.read(lead_id)
+        assert record.source.model_dump() == source
+        assert_stored_form(record, body)
+    print(f"V1d {scenario} events=2 uploads=2 leads={len(expected)} actions=0")

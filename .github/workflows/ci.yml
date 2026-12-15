@@ -238,6 +238,11 @@ jobs:
         run: >-
           cargo test --release --lib --manifest-path desktop/src-tauri/Cargo.toml
           -- --test-threads=1
+      - name: Verify offline lead isolation in the Windows engine
+        shell: pwsh
+        run: |
+          $env:EW_TEST_ENGINE = "$env:RUNNER_TEMP/ew-source-cutover/full/release-engine.exe"
+          uv run --project . pytest -o addopts= -sv tests/lead_packaged_proof.py
       - name: Smoke-test the preserved Windows engine and adjacent runtime
         shell: pwsh
         run: |
@@ -298,6 +303,10 @@ jobs:
         run: node test-browser/common-header.mjs
         timeout-minutes: 2
       - run: ../scripts/build-desktop-sidecar.sh
+      - name: Verify offline lead isolation in the Linux engine
+        run: |
+          export EW_TEST_ENGINE="$PWD/src-tauri/binaries/eom-mail-engine-$(rustc --print host-tuple)"
+          uv run --project .. pytest -o addopts= -sv ../tests/lead_packaged_proof.py
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
