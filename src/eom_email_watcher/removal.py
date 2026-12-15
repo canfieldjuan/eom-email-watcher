@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 from connect_automate.locking import OperationLockBusy, connect_operation_lock
 
@@ -429,6 +430,70 @@ def freeze(db, key, kind, message_ids, *, accepted_at):
                         None,
                     ),
                 )
+
+
+@dataclass(frozen=True)
+class LeadPurge:
+    host_id: UUID
+    organization_id: UUID
+    namespace_id: UUID
+    provider: str
+    account_id: str
+    mailbox_identity_key: str
+    message_id: str
+    cutoff: datetime
+
+
+def lead_purges(store, request_id: str) -> frozenset[LeadPurge]:
+    """Project frozen sources onto their capture destinations, even after local deletion.
+
+    The accepted instant belongs to the request. Never advance it on retry or
+    narrow a physical purge to one fire. Local completion says nothing about
+    the receiver's progress.
+    """
+    from .automation.lead_capture import LeadCaptureIntent
+
+    with store.connection() as db:
+        rows = db.execute(
+            """WITH units AS (
+                SELECT DISTINCT i.accepted_at, t.source_identities_json
+                FROM message_removal_intents i
+                JOIN message_removal_targets t ON t.intent_id = i.intent_id
+                WHERE i.request_id = ?
+            ), frozen AS (
+                SELECT DISTINCT u.accepted_at,
+                    json_extract(s.value, '$.provider') AS provider,
+                    json_extract(s.value, '$.account_id') AS account_id,
+                    json_extract(s.value, '$.mailbox_identity_key') AS mailbox,
+                    json_extract(s.value, '$.provider_message_id') AS physical_id
+                FROM units u, json_each(u.source_identities_json) s
+            )
+            SELECT f.accepted_at, l.intent_json
+            FROM lead_capture_intents l JOIN frozen f
+              ON f.provider = json_extract(CAST(l.intent_json AS TEXT), '$.rule.provider')
+             AND f.account_id = json_extract(CAST(l.intent_json AS TEXT), '$.rule.account_id')
+             AND f.mailbox
+                 = json_extract(CAST(l.intent_json AS TEXT), '$.rule.mailbox_identity_key')
+             AND f.physical_id = json_extract(CAST(l.intent_json AS TEXT), '$.physical_message_id')
+            WHERE l.capture_started_at IS NOT NULL""",
+            (request_id,),
+        )
+        targets = set()
+        for accepted_at, encoded in rows:
+            intent = LeadCaptureIntent.model_validate_json(encoded)
+            targets.add(
+                LeadPurge(
+                    host_id=intent.target.host_id,
+                    organization_id=intent.target.organization_id,
+                    namespace_id=intent.target.namespace_id,
+                    provider=intent.rule.provider,
+                    account_id=intent.rule.account_id,
+                    mailbox_identity_key=intent.rule.mailbox_identity_key,
+                    message_id=intent.physical_message_id,
+                    cutoff=datetime.fromisoformat(accepted_at),
+                )
+            )
+    return frozenset(targets)
 
 
 def _accept_in_transaction(db, key, kind, parameters, message_ids, *, now, authority):

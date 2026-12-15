@@ -21,6 +21,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import ValidationError
+from test_automation_rules import exact_sender_admission
 from test_lead_capture_reservation import (
     MAILBOX_IDENTITY_KEY,
     RECEIVER_PIN,
@@ -32,7 +33,7 @@ from test_lead_form import signing as signing
 from test_lead_raw_capture import _body, _Response
 from test_lead_raw_capture import capture as capture
 
-from eom_email_watcher import engine_api
+from eom_email_watcher import engine_api, removal
 from eom_email_watcher.automation.lead_capture import (
     LeadCaptureUnavailable,
     LeadDeliveryReceipt,
@@ -434,6 +435,14 @@ def completion(reference: LeadUploadReference, result):
         "settle-retry",
         "post-fence-unknown",
         "upload-wins",
+        "remove-before-bind",
+        "remove-bound",
+        "remove-custody",
+        "remove-workflow",
+        "remove-lead",
+        "remove-both-events",
+        "remove-earlier-event",
+        "remove-then-new-event",
     ],
 )
 def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenario):
@@ -447,8 +456,10 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
     )
     from connect_automate.lead_intake.source_store import SourceAuthenticationError
 
-    lost_ack = scenario != "ack"
-    interrupted = scenario not in ("ack", "lost-ack", "lost-ack-then-unavailable")
+    removing = scenario.startswith("remove-")
+    two_events = scenario in ("remove-both-events", "remove-earlier-event", "remove-then-new-event")
+    lost_ack = scenario != "ack" and not two_events
+    interrupted = not removing and scenario not in ("ack", "lost-ack", "lost-ack-then-unavailable")
     phases = []
     settlements = []
     posts = []
@@ -468,7 +479,8 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
     prepares = []
 
     class Adapter:
-        def __init__(self, handoff, *, reopened=False):
+        def __init__(self, handoff, *, reopened=False, capture_time=None):
+            self.capture_time = capture_time
             self.handoff = handoff
             self.reopened = reopened
 
@@ -514,7 +526,7 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
             )
             assert form.body == BODY
             snapshot_id = uuid4()
-            captured = datetime.now(UTC).replace(microsecond=0)
+            captured = self.capture_time or datetime.now(UTC).replace(microsecond=0)
             deadline = captured + timedelta(minutes=2)
             raw, digest = signed_source(
                 intent, form, signer, key_id, snapshot_id, captured, deadline
@@ -549,8 +561,19 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 content = artifact.get_payload(decode=True)
                 assert hashlib.sha256(content).hexdigest() == reference.envelope_sha256
                 posts.append(job.job_id)
+                if scenario == "remove-before-bind":
+                    in_flight.append((request, content))
+                    raise httpx.ReadTimeout("stopped before binding")
                 self.handoff.custody.bind_upload(request)
-                if interrupted:
+                if scenario == "remove-custody":
+                    self.handoff._prepare(request, content)
+                    raise httpx.ReadTimeout("stopped after custody")
+                if scenario == "remove-workflow":
+                    self.handoff.runtime._submit_custody_source(
+                        custody=self.handoff, request=request, raw_source_bytes=content
+                    )
+                    raise httpx.ReadTimeout("stopped after workflow")
+                if interrupted or scenario == "remove-bound":
                     in_flight.append((request, content))
                     raise httpx.ReadTimeout("stopped after upload binding")
                 result = self.handoff.submit(request=request, raw_source_bytes=content)
@@ -699,11 +722,123 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 }
             )
             result = self.handoff.recover(request=request)
+            if result.status == "incomplete":
+                assert result.reason == "source_unavailable"
+                recovery_results.append(result)
+                return None
             assert result.status == "completed" and result.source_receipt == self.receipt
             recovery_results.append(result)
             return completion(ref, result)
 
     engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=Adapter(first_handoff))
+    if removing:
+        fire = runtime.store.automation_fire(fire_id)
+        intent, started = runtime.store.lead_capture_intent(fire_id)
+        ref, lead_id = runtime.store.lead_delivery(fire_id)
+        assert started
+        cutoff = ref.captured_at
+        store = runtime.store
+        if two_events:
+            assert lead_id == receiver_results[0].lead.lead_id
+            # A second independent EW event for the same physical source.
+            later = scenario != "remove-both-events"
+            applied = scenario == "remove-then-new-event"
+            if later:
+                key = remove_message(store, fire.message_id, cutoff)
+                if applied:
+                    purge_and_replay(store, key, first_handoff, cutoff)
+            other = sender / "second"
+            other.mkdir()
+            runtime, fire_id = queue_body(other, intent.target)
+            second = cutoff + timedelta(seconds=int(later))
+            owner, _, _ = open_receiver(clock=lambda: max(datetime.now(UTC), second))
+            engine_api._dispatch_automation_fires(
+                runtime, limit=1, lead_capture=Adapter(owner, capture_time=second)
+            )
+            other_intent, _ = runtime.store.lead_capture_intent(fire_id)
+            assert other_intent.receiver_event_id != intent.receiver_event_id
+            assert parts(other_intent)[1] == parts(intent)[1]
+            assert runtime.store.lead_delivery(fire_id)[1] == lead_id
+            assert len(receiver_results) == len(requests) == len(posts) == 2
+            assert receiver_results[0].source_receipt != receiver_results[1].source_receipt
+            assert receiver_results[0].lead == receiver_results[1].lead
+            if not later:
+                key = remove_message(store, fire.message_id, cutoff)
+            assert custody_rows(owner) == [
+                (instant(cutoff), "purged" if applied else "retained"),
+                (instant(second), "retained"),
+            ]
+            purge_and_replay(store, key, owner, cutoff, applied=applied)
+            expected = [
+                (instant(cutoff), "purged"),
+                (instant(second), "retained" if later else "purged"),
+            ]
+            assert custody_rows(owner) == expected
+            assert_private_sender(sender, signed_wire)
+            print(f"V1d removal {scenario} events=2 retained={int(later)} leads=1")
+            return
+
+        assert lead_id is None
+        original = store.lead_recovery(fire)
+        assert original.upload == ref
+        disabled = store.set_automation_rule_enabled(
+            str(intent.rule_id), intent.rule_version, False
+        )
+        assert not disabled.summary.enabled
+        if scenario == "remove-workflow":
+            cutoff += timedelta(microseconds=123456)
+        key = remove_message(store, fire.message_id, cutoff)
+        runtime.store = Store(store.path)
+        assert runtime.store.lead_recovery(fire) == original
+        owner, _, _ = open_receiver()
+        custodied = scenario in ("remove-custody", "remove-workflow", "remove-lead")
+        assert custody_rows(owner) == (
+            [(instant(ref.captured_at), "retained")] if custodied else []
+        )
+        purge_and_replay(runtime.store, key, owner, cutoff)
+        if scenario in ("remove-before-bind", "remove-bound"):
+            ((upload, content),) = in_flight
+            with pytest.raises(SourceAuthenticationError):
+                if scenario == "remove-before-bind":
+                    owner.custody.bind_upload(upload)
+                else:
+                    owner.submit(request=upload, raw_source_bytes=content)
+
+        owner, workflow, leads = open_receiver()
+        engine_api._dispatch_automation_fires(
+            runtime, limit=1, lead_capture=Adapter(owner, reopened=True)
+        )
+        state = runtime.store.automation_fire(fire_id).state
+        assert lookups == [str(ref.job_id)]
+        assert len(requests) == len(posts) == len(prepares) == 1
+        if scenario == "remove-lead":
+            assert recovery_results == receiver_results
+            assert state == "completed"
+            lead_id = receiver_results[0].lead.lead_id
+            assert leads.read(lead_id).reference == receiver_results[0].lead
+        elif scenario in ("remove-custody", "remove-workflow"):
+            (result,) = recovery_results
+            assert result.status == "incomplete" and result.reason == "source_unavailable"
+            assert state == "pending_dispatch"
+        elif scenario == "remove-bound":
+            assert phases == ["fenced_empty"] and state == "source_unavailable"
+        else:
+            assert phases == ["prepared"] and state == "pending_dispatch"
+        assert runtime.store.lead_delivery(fire_id) == (ref, lead_id)
+        assert custody_rows(owner) == ([(instant(ref.captured_at), "purged")] if custodied else [])
+        with workflow.read_connection() as db:
+            assert db.execute("SELECT count(*) FROM workflow_event_receipts").fetchone()[0] == int(
+                scenario in ("remove-workflow", "remove-lead")
+            )
+            assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
+        with closing(sqlite_connect(leads.path)) as db:
+            assert db.execute("SELECT lead_id FROM leads").fetchall() == (
+                [(lead_id,)] if lead_id else []
+            )
+        assert_private_sender(sender, signed_wire)
+        print(f"V1d removal {scenario} state={state} leads={int(lead_id is not None)}")
+        return
+
     if interrupted:
         assert not receiver_results
         intent, started = runtime.store.lead_capture_intent(fire_id)
@@ -1195,3 +1330,138 @@ def test_recovery_ids_remain_bound_to_the_original_fire(queued_upload):
             "INSERT INTO lead_recovery_operations VALUES (?, ?)",
             (str(uuid4()), recovery.operations.model_dump_json().encode()),
         )
+
+
+def remove_message(store, message_id, cutoff):
+    with removal.acceptance_scope(store) as acceptance:
+        result = store.request_removal(
+            "delete", {"message_id": message_id}, acceptance=acceptance, now=cutoff
+        )
+    assert result.completed == result.requested == 1
+    return result.request_id
+
+
+def test_removal_reopens_frozen_physical_target(queued_upload):
+    runtime, fire, start, reference, _ = queued_upload
+    store = runtime.store
+    start()
+    intent, _ = store.lead_capture_intent(fire.fire_id)
+    assert fire.message_id != intent.physical_message_id
+    cutoff = reference.captured_at + timedelta(seconds=7, microseconds=451)
+    assert store.add_message(
+        message_id="unrelated",
+        provider=intent.rule.provider,
+        account_id=intent.rule.account_id,
+        provider_message_id="other",
+        mailbox_identity_key=intent.rule.mailbox_identity_key,
+        thread_id=None,
+        sender=intent.rule.sender,
+        sender_name=None,
+        subject="Other",
+        received_at=reference.captured_at.isoformat(),
+        admission=exact_sender_admission(
+            intent.rule.sender, None, intent.rule.mailbox_identity_key
+        ),
+    )
+    other_key = remove_message(store, "unrelated", reference.captured_at)
+    key = remove_message(store, fire.message_id, cutoff)
+    reopened = Store(store.path)
+    assert not removal.lead_purges(reopened, other_key)
+    with reopened.connection() as db:
+        assert db.execute("SELECT count(*) FROM messages").fetchone()[0] == 0
+    (target,) = removal.lead_purges(reopened, key)
+    assert target.cutoff == cutoff
+    assert target.host_id == intent.target.host_id
+    assert target.organization_id == intent.target.organization_id
+    assert target.namespace_id == intent.target.namespace_id
+    assert target.provider == intent.rule.provider
+    assert target.account_id == intent.rule.account_id
+    assert target.mailbox_identity_key == intent.rule.mailbox_identity_key
+    assert target.message_id == intent.physical_message_id
+    assert removal.lead_purges(reopened, "unrelated") == frozenset()
+
+
+def custody_rows(owner):
+    with closing(sqlite_connect(owner.custody._store.path)) as db:
+        rows = db.execute(
+            "SELECT captured_at, state FROM source_custody ORDER BY captured_at"
+        ).fetchall()
+        assert db.execute("SELECT count(*) FROM source_content").fetchone()[0] == sum(
+            state == "retained" for _, state in rows
+        )
+        return rows
+
+
+def purge_and_replay(store, key, owner, cutoff, *, applied=False):
+    from connect_automate.lead_intake.content import SourceContent
+    from connect_automate.lead_intake.source import SourceIdentity
+
+    source = owner.custody._store
+    for expected in (not applied, False):
+        (target,) = removal.lead_purges(Store(store.path), key)
+        assert target.cutoff == cutoff
+        assert str(target.host_id) == source.host_id
+        assert str(target.organization_id) == source.organization_id
+        identity = SourceIdentity(
+            namespace_id=str(target.namespace_id),
+            provider=target.provider,
+            account_id=target.account_id,
+            mailbox_identity_key=target.mailbox_identity_key,
+            message_id=target.message_id,
+        )
+        content = SourceContent(source, clock=owner.clock)
+        assert content.purge_message(identity, cutoff=target.cutoff) is expected
+        with closing(sqlite_connect(source.path)) as db:
+            ((horizon,),) = db.execute("SELECT cutoff FROM source_purge_horizons")
+            assert datetime.fromisoformat(horizon) == cutoff
+
+
+@pytest.mark.parametrize("changed", ["none", "provider", "account", "mailbox", "physical"])
+def test_removal_matches_only_the_frozen_alias(queued_upload, changed):
+    runtime, fire, start, ref, _ = queued_upload
+    store = runtime.store
+    start()
+    intent, _ = store.lead_capture_intent(fire.fire_id)
+    # Model canonical promotion. Only the retained location names the old copy.
+    with store.connection() as db:
+        db.execute(
+            """UPDATE messages SET provider=?, account_id=?, provider_message_id='promoted'
+               WHERE message_id=?""",
+            (
+                "imap" if changed == "provider" else intent.rule.provider,
+                "other" if changed == "account" else intent.rule.account_id,
+                fire.message_id,
+            ),
+        )
+        updated = db.execute(
+            """UPDATE message_locations SET provider=?, account_id=?, mailbox_identity_key=?,
+               provider_message_id=? WHERE message_id=?""",
+            (
+                "imap" if changed == "provider" else intent.rule.provider,
+                "other" if changed == "account" else intent.rule.account_id,
+                "b" * 64 if changed == "mailbox" else intent.rule.mailbox_identity_key,
+                "another-copy" if changed == "physical" else intent.physical_message_id,
+                fire.message_id,
+            ),
+        )
+        assert updated.rowcount == 1
+    key = remove_message(store, fire.message_id, ref.captured_at)
+    targets = removal.lead_purges(store, key)
+    if changed == "none":
+        (target,) = targets
+        assert target.message_id == intent.physical_message_id
+    else:
+        assert not targets
+
+
+def test_rollback_disables_unstarted_capture(queued_upload):
+    runtime, fire, _, ref, _ = queued_upload
+    store = runtime.store
+    intent, started = store.lead_capture_intent(fire.fire_id)
+    assert not started
+    store.set_automation_rule_enabled(str(intent.rule_id), intent.rule_version, False)
+    with pytest.raises(LeadCaptureUnavailable):
+        store.require_lead_capture_source(fire, intent)
+    key = remove_message(store, fire.message_id, ref.captured_at)
+    assert not removal.lead_purges(store, key)
+    assert store.lead_capture_intent(fire.fire_id) == (intent, False)
