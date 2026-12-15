@@ -136,6 +136,10 @@ class RecordingAdapter:
         self.observed.append(reservation)
         return reservation
 
+    def status(self, recovery, remaining):
+        assert recovery.upload is None
+        raise LeadCaptureUnavailable("reservation-only fixture")
+
     def capture(self, intent, remaining):
         assert self.runtime.store.lead_capture_intent(self.fire_id) == (intent, True)
         with self.runtime.store.connection() as db:

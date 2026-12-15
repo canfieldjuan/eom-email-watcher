@@ -5450,12 +5450,25 @@ def _dispatch_reserved_lead(
 
     try:
         if started:
-            delivery = runtime.store.lead_delivery(fire.fire_id)
-            if delivery is None or delivery[1] is not None:
-                return
-            receipt = adapter.recover(intent, delivery[0], remaining)
-            if receipt is not None:
-                runtime.store.complete_lead_delivery(fire.fire_id, receipt)
+            # An active capture holds this same lock through submission. Only
+            # reconcile after it exits, then re-read the fire under the lock.
+            with runtime.store.source_locks(
+                (fire.message_id,), busy_message="Lead source is changing"
+            ):
+                recovery = runtime.store.lead_recovery(fire)
+                if recovery is None:
+                    return
+                outcome = recovery.reconcile(adapter, remaining)
+                if outcome == "capture_lost":
+                    runtime.store.transition_automation_fire(
+                        fire_id=fire.fire_id,
+                        expected_state="pending_dispatch",
+                        expected_version=fire.state_version,
+                        next_state="source_unavailable",
+                        reason="capture_lost",
+                    )
+                elif outcome is not None:
+                    runtime.store.complete_lead_delivery(fire.fire_id, outcome)
             return
 
         require_selected_sender()
