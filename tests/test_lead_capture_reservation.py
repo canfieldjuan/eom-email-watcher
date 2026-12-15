@@ -75,7 +75,7 @@ def target_for(route_digest):
     )
 
 
-def selected_message(tmp_path, target=None):
+def selected_message(tmp_path, target=None, *, physical_id=SOURCE_ID):
     target = target or target_for("a" * 64)
     store = initialized_store(tmp_path)
     rule = store.put_automation_rule(body_rule(target.route_digest))
@@ -83,7 +83,7 @@ def selected_message(tmp_path, target=None):
         message_id=MESSAGE_ID,
         provider="gmail",
         account_id="gmail-default",
-        provider_message_id=SOURCE_ID,
+        provider_message_id=physical_id,
         mailbox_identity_key=MAILBOX_IDENTITY_KEY,
         thread_id=None,
         sender=SENDER,
@@ -101,8 +101,8 @@ def selected_message(tmp_path, target=None):
     return store, arguments
 
 
-def queue_body(tmp_path, target=None):
-    store, arguments = selected_message(tmp_path, target)
+def queue_body(tmp_path, target=None, *, physical_id=SOURCE_ID):
+    store, arguments = selected_message(tmp_path, target, physical_id=physical_id)
     fire_id = store.admit_lead_body(**arguments)
     assert store.admit_lead_body(**arguments) == fire_id
     assert len(store.automation_fire_attempts(fire_id)) == 1

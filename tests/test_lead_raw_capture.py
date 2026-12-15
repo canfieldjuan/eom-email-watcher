@@ -82,7 +82,7 @@ def capture(monkeypatch):
     gateway = gmail.GmailGateway(request, IDENTITY, credentials)
     calls = []
 
-    def read(response, **changes):
+    def read(response, *, message_id=SOURCE_ID, **changes):
         class Session:
             async def __aenter__(self):
                 return self
@@ -97,8 +97,9 @@ def capture(monkeypatch):
                 return response
 
         monkeypatch.setattr(gmail, "_new_gmail_raw_client", Session)
+        request.uri = URI.removesuffix(SOURCE_ID) + message_id
         return gateway.lead_raw_message(
-            SOURCE_ID,
+            message_id,
             **(
                 {"mailbox_identity_key": IDENTITY, "scope": SCOPE, "remaining_timeout": lambda: 5.0}
                 | changes
