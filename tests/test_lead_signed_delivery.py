@@ -7,6 +7,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
@@ -35,6 +36,7 @@ from eom_email_watcher import engine_api
 from eom_email_watcher.automation.lead_capture import (
     LeadCaptureUnavailable,
     LeadDeliveryReceipt,
+    LeadObservation,
     LeadReservation,
     LeadUploadReference,
 )
@@ -295,7 +297,10 @@ def receiver(tmp_path, monkeypatch):
     owner_id = str(uuid4())
     now = datetime.now(UTC)
 
-    def open_receiver(*, initialize=False):
+    def current_time():
+        return datetime.now(UTC)
+
+    def open_receiver(*, initialize=False, clock=current_time):
         source = SourceStore(private / "custody.sqlite3", private_root=private, **scope_fields)
         leads = _LeadStore(
             private / "leads.sqlite3", private_root=private, owner_id=owner_id, **scope_fields
@@ -334,9 +339,6 @@ def receiver(tmp_path, monkeypatch):
             )
             leads.initialize()
             store.initialize()
-
-        def clock():
-            return datetime.now(UTC)
 
         pack = PackRuntime.load(
             pack_bytes,
@@ -406,11 +408,11 @@ def completed_job(job, payload):
     )
 
 
-def completion(job, result):
+def completion(reference: LeadUploadReference, result):
     receipt = result.source_receipt
     assert result.lead.organization_id == receipt.organization_id
     return LeadDeliveryReceipt(
-        job_id=UUID(job.job_id),
+        job_id=reference.job_id,
         organization_id=UUID(receipt.organization_id),
         event_id=UUID(receipt.event_id),
         payload_digest=receipt.payload_digest,
@@ -419,17 +421,40 @@ def completion(job, result):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scenario", ["ack", "lost-ack", "lost-ack-then-unavailable"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "ack",
+        "lost-ack",
+        "lost-ack-then-unavailable",
+        "before-reference",
+        "before-post",
+        "bound",
+        "settle-lost-ack",
+        "settle-retry",
+        "post-fence-unknown",
+        "upload-wins",
+    ],
+)
 def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenario):
     from connect_automate import connect
     from connect_automate.lead_intake.custody_protocol import (
+        SettleRequest,
         StatusRequest,
         canonical_request,
         canonical_status_result_v1_2,
         parse_untrusted_status_result_v1_2,
     )
+    from connect_automate.lead_intake.source_store import SourceAuthenticationError
 
     lost_ack = scenario != "ack"
+    interrupted = scenario not in ("ack", "lost-ack", "lost-ack-then-unavailable")
+    phases = []
+    settlements = []
+    posts = []
+    controls = []
+    # Only the simulated in-flight receiver can finish a delayed POST.
+    in_flight = []
     lookups = []
 
     runtime, fire_id, sender, capability, signer, key_id, open_receiver = receiver
@@ -503,10 +528,14 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 recovery_deadline=deadline,
                 payload_digest=digest,
             )
+            if scenario == "before-reference":
+                raise LeadCaptureUnavailable("stopped before reference write")
             runtime.store.record_lead_upload(fire_id, reference)
             assert Store(runtime.store.path).lead_delivery(fire_id) == (reference, None)
             observed_jobs.append(job.request_json)
             request = delivery_request(intent, reference, "upload")
+            if scenario == "before-post":
+                raise LeadCaptureUnavailable("stopped before upload")
 
             def receive(post):
                 assert post.method == "POST" and post.url.path == "/v2/jobs"
@@ -519,7 +548,11 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 assert received == job
                 content = artifact.get_payload(decode=True)
                 assert hashlib.sha256(content).hexdigest() == reference.envelope_sha256
+                posts.append(job.job_id)
                 self.handoff.custody.bind_upload(request)
+                if interrupted:
+                    in_flight.append((request, content))
+                    raise httpx.ReadTimeout("stopped after upload binding")
                 result = self.handoff.submit(request=request, raw_source_bytes=content)
                 assert result.status == "completed"
                 receiver_results.append(result)
@@ -534,57 +567,211 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
                 except connect.ConnectError as exc:
                     assert lost_ack and exc.retryable and exc.code == "PROVIDER_UNAVAILABLE"
                     raise LeadCaptureUnavailable("upload outcome unknown") from None
-            return self.resolve(
-                job, update, delivery_request(intent, reference, "resume"), remaining
-            )
+            recovery = runtime.store.lead_recovery(runtime.store.automation_fire(fire_id))
+            observed = self.project(update.result.outputs[0].payload, request)
+            return self.resume(recovery, observed, remaining)
 
         def job_status(self, job, request):
-            status = StatusRequest.model_validate(request.model_dump() | {"operation": "status"})
+            status = StatusRequest.model_validate(
+                request.model_dump()
+                | {"operation": "status", "job_id": str(uuid4()), "control_id": str(uuid4())}
+            )
             result = self.handoff.status_v1_2(request=status)
             return completed_job(job, canonical_status_result_v1_2(result))
 
-        def recover(self, intent, reference, remaining):
+        def project(self, raw, request):
+            status = parse_untrusted_status_result_v1_2(raw)
+            if status.status != "resolved":
+                raise LeadCaptureUnavailable("status unresolved")
+            assert status.scope == request.scope and status.capture == request.payload.capture
+            assert status.handoff_id == request.handoff_id
+            self.receipt = status.source_receipt
+            phases.append(status.capture_phase)
+            return LeadObservation(
+                handoff_id=UUID(status.handoff_id),
+                fence_generation=status.fence_generation,
+                observed_at=datetime.fromisoformat(status.observed_at),
+                phase=status.capture_phase,
+            )
+
+        def status(self, recovery, remaining):
             assert self.reopened
             remaining()
-            job = reference.restore(capability)
-            observed_jobs.append(job.request_json)
-            request = delivery_request(intent, reference, "resume")
+            controls.append(recovery.operations)
+            if scenario == "post-fence-unknown" and len(controls) == 3:
+                raise LeadCaptureUnavailable("post-fence lookup unavailable")
+            intent = recovery.reservation.intent
+            reference = recovery.upload
+            if reference is not None:
+                job = reference.restore(capability)
+                observed_jobs.append(job.request_json)
+                request = delivery_request(intent, reference, "upload")
 
-            def observe_job(get):
-                assert get.method == "GET" and get.url.path == f"/v2/jobs/{job.job_id}"
-                lookups.append(job.job_id)
-                if scenario == "lost-ack-then-unavailable" and len(lookups) == 1:
-                    raise httpx.ReadTimeout("synthetic status unavailable")
-                # The fixture transport resolves the actual durable receiver operation by id.
-                with closing(sqlite_connect(self.handoff.custody._store.path)) as db:
-                    row = db.execute(
-                        "SELECT request FROM source_handoff_operations WHERE job_id = ?",
-                        (job.job_id,),
-                    ).fetchone()
-                assert row[0].encode() == canonical_request(
-                    delivery_request(intent, reference, "upload")
-                )
-                return self.job_status(job, request)
+                def observe_job(get):
+                    assert get.method == "GET" and get.url.path == f"/v2/jobs/{job.job_id}"
+                    lookups.append(job.job_id)
+                    if scenario == "lost-ack-then-unavailable" and len(lookups) == 1:
+                        raise httpx.ReadTimeout("synthetic status unavailable")
+                    # The fixture transport resolves the original upload by job ID.
+                    with closing(sqlite_connect(self.handoff.custody._store.path)) as db:
+                        row = db.execute(
+                            "SELECT request FROM source_handoff_operations WHERE job_id = ?",
+                            (job.job_id,),
+                        ).fetchone()
+                    if row is None:
+                        return httpx.Response(
+                            404,
+                            json={
+                                "protocol_version": 2,
+                                "error": {
+                                    "code": "JOB_NOT_FOUND",
+                                    "message": "unknown job",
+                                    "retryable": False,
+                                },
+                            },
+                        )
+                    assert row[0].encode() == canonical_request(request)
+                    return self.job_status(job, request)
 
-            with httpx.Client(transport=httpx.MockTransport(observe_job)) as transport:
-                try:
-                    update = connect.ConnectV2Client(capability, client=transport).get(job)
-                except connect.ConnectError as exc:
-                    assert exc.retryable and exc.code == "PROVIDER_UNAVAILABLE"
-                    raise LeadCaptureUnavailable("status unavailable") from None
-            return self.resolve(job, update, request, remaining)
-
-        def resolve(self, job, update, request, remaining):
-            status = parse_untrusted_status_result_v1_2(update.result.outputs[0].payload)
-            assert status.status == "resolved" and status.capture_phase == "custodied"
-            assert status.capture == request.payload.capture and status.scope == request.scope
+                with httpx.Client(transport=httpx.MockTransport(observe_job)) as transport:
+                    try:
+                        update = connect.ConnectV2Client(capability, client=transport).get(job)
+                    except connect.ConnectError as exc:
+                        if exc.code != "JOB_NOT_FOUND":
+                            assert exc.retryable and exc.code == "PROVIDER_UNAVAILABLE"
+                            raise LeadCaptureUnavailable("status unavailable") from None
+                    else:
+                        return self.project(update.result.outputs[0].payload, request)
+            # No upload mapping is not evidence of loss. Query the original reservation.
             remaining()
+            request = StatusRequest.model_validate(
+                prepare_request(intent, self.handoff.route).model_dump()
+                | {
+                    "operation": "status",
+                    "payload": {"capture": None},
+                    "job_id": str(uuid4()),
+                    "control_id": str(uuid4()),
+                    "expected_fence_generation": recovery.reservation.fence_generation,
+                }
+            )
+            status = self.handoff.status_v1_2(request=request)
+            return self.project(canonical_status_result_v1_2(status), request)
+
+        def settle(self, recovery, status, remaining):
+            remaining()
+            intent = recovery.reservation.intent
+            capture = None
+            if status.phase == "upload_possible":
+                capture = delivery_request(intent, recovery.upload, "upload").payload.capture
+            request = SettleRequest.model_validate(
+                prepare_request(intent, self.handoff.route).model_dump()
+                | {
+                    "operation": "settle",
+                    "payload": {"capture": capture},
+                    "expected_fence_generation": status.fence_generation,
+                    "job_id": str(recovery.operations.settle_job),
+                    "control_id": str(recovery.operations.settle_control),
+                }
+            )
+            settlements.append(canonical_request(request))
+            if scenario == "settle-retry" and len(settlements) == 1:
+                raise LeadCaptureUnavailable("stopped before fence commit")
+            if scenario == "upload-wins":
+                upload, content = in_flight.pop()
+                receiver_results.append(
+                    first_handoff.submit(request=upload, raw_source_bytes=content)
+                )
+            self.handoff.custody.close_admission(request)
+            if scenario == "settle-lost-ack":
+                raise LeadCaptureUnavailable("lost fence acknowledgement")
+
+        def resume(self, recovery, status, remaining):
+            remaining()
+            assert status.phase == "custodied"
+            ref = recovery.upload
+            request = delivery_request(recovery.reservation.intent, ref, "resume")
+            request = type(request).model_validate(
+                request.model_dump()
+                | {
+                    "job_id": str(recovery.operations.resume_job),
+                    "control_id": str(recovery.operations.resume_control),
+                    "expected_fence_generation": status.fence_generation,
+                }
+            )
             result = self.handoff.recover(request=request)
-            assert result.status == "completed" and result.source_receipt == status.source_receipt
+            assert result.status == "completed" and result.source_receipt == self.receipt
             recovery_results.append(result)
-            return completion(job, result)
+            return completion(ref, result)
 
     engine_api._dispatch_automation_fires(runtime, limit=1, lead_capture=Adapter(first_handoff))
+    if interrupted:
+        assert not receiver_results
+        intent, started = runtime.store.lead_capture_intent(fire_id)
+        assert started
+        expiry = datetime.fromisoformat(instant(intent.created_at + timedelta(minutes=1)))
+        before = expiry - timedelta(microseconds=1)
+
+        def restart(at):
+            runtime.store = Store(runtime.store.path)
+            owner, workflow, leads = open_receiver(clock=lambda: at)
+            engine_api._dispatch_automation_fires(
+                runtime, limit=1, lead_capture=Adapter(owner, reopened=True)
+            )
+            return owner, workflow, leads
+
+        restart(before)
+        assert runtime.store.automation_fire(fire_id).state == "pending_dispatch"
+        assert settlements == []
+        unbound = scenario in ("before-reference", "before-post")
+        assert phases == ["prepared" if unbound else "upload_possible"]
+        owner, workflow, leads = restart(expiry)
+        assert phases[1] == ("expired_unfenced" if unbound else "upload_possible")
+        if scenario in ("settle-retry", "settle-lost-ack", "post-fence-unknown"):
+            assert runtime.store.automation_fire(fire_id).state == "pending_dispatch"
+            owner, workflow, leads = restart(expiry)
+        assert len(settlements) == (2 if scenario == "settle-retry" else 1)
+        assert len(set(settlements)) == 1
+        assert len(set(controls)) == 1
+        assert len(set(controls[0].model_dump().values())) == 4
+        assert len(prepares) == len(requests) == len(streams) == 1
+        assert len(posts) == int(not unbound)
+        assert len(runtime.store.automation_fire_attempts(fire_id)) == 1
+        if scenario == "before-reference":
+            assert lookups == [] and runtime.store.lead_delivery(fire_id) is None
+        else:
+            original_ref, _ = runtime.store.lead_delivery(fire_id)
+            assert lookups == [str(original_ref.job_id)] * len(phases)
+            assert observed_jobs == [observed_jobs[0]] * (1 + len(lookups))
+        fire = runtime.store.automation_fire(fire_id)
+        if scenario == "upload-wins":
+            assert phases[-1] == "custodied"
+            assert fire.state == "completed"
+            assert recovery_results == receiver_results
+            assert runtime.store.lead_delivery(fire_id)[1] == receiver_results[0].lead.lead_id
+        else:
+            assert phases[-1] == "fenced_empty"
+            assert (fire.state, fire.reason) == ("source_unavailable", "capture_lost")
+            assert not recovery_results
+            if in_flight:
+                upload, content = in_flight.pop()
+                with pytest.raises(SourceAuthenticationError):
+                    first_handoff.submit(request=upload, raw_source_bytes=content)
+        with closing(sqlite_connect(leads.path)) as db:
+            assert db.execute("SELECT count(*) FROM leads").fetchone()[0] == int(
+                scenario == "upload-wins"
+            )
+        with workflow.read_connection() as db:
+            assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
+        assert_private_sender(sender, signed_wire)
+        previous = list(phases)
+        restart(expiry)
+        assert phases == previous
+        print(
+            f"V1d interrupted {scenario} {phases} outcome={fire.reason} "
+            f"captures=1 posts={len(posts)}"
+        )
+        return
+
     (original,) = receiver_results
     first_ref, acked = runtime.store.lead_delivery(fire_id)
     assert acked == (None if lost_ack else original.lead.lead_id)
@@ -647,6 +834,11 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
         assert db.execute("SELECT count(*) FROM workflow_actions").fetchone()[0] == 0
     with closing(sqlite_connect(leads.path)) as db:
         assert db.execute("SELECT lead_id FROM leads").fetchall() == [(original.lead.lead_id,)]
+    assert_private_sender(sender, signed_wire)
+    print(f"V1d signed delivery ack_lost={lost_ack} captures=1 uploads=1 leads=1 same_lead=true")
+
+
+def assert_private_sender(sender, signed_wire):
     for path in sender.rglob("*"):
         if path.is_file():
             data = path.read_bytes()
@@ -654,7 +846,6 @@ def test_signed_delivery_reopens_to_same_lead(receiver, capture, signing, scenar
             assert BODY not in data
             assert base64.b64encode(BODY) not in data
             assert signed_wire not in data
-    print(f"V1d signed delivery ack_lost={lost_ack} captures=1 uploads=1 leads=1 same_lead=true")
 
 
 @pytest.fixture
@@ -705,9 +896,10 @@ def test_upload_requires_original_claim_and_frozen_reference(queued_upload):
     with pytest.raises(LeadCaptureUnavailable, match="no committed upload"):
         store.complete_lead_delivery(key, receipt)
     assert store.lead_delivery(key) is None
-    assert store.automation_fires_in_states(("pending_dispatch",), include_lead_body=True) == ()
-    no_retry = SimpleNamespace(recover=lambda *_: pytest.fail("unexpected recovery"))
-    engine_api._dispatch_reserved_lead(runtime, fire, no_retry, 0)
+    assert store.automation_fires_in_states(("pending_dispatch",)) == ()
+    assert store.automation_fires_in_states(("pending_dispatch",), include_lead_body=True) == (
+        fire,
+    )
     store.record_lead_upload(key, ref)
     Store(store.path).record_lead_upload(key, ref)
     with pytest.raises(LeadCaptureUnavailable, match="committed capture"):
@@ -813,7 +1005,11 @@ def test_competing_completions_preserve_first_lead(queued_upload, monkeypatch):
         "config_admission_snapshot",
         lambda *_: pytest.fail("recovery must not start a new sender selection"),
     )
-    unavailable = SimpleNamespace(recover=lambda *_: None)
+
+    def unknown(*_):
+        raise LeadCaptureUnavailable("status unknown")
+
+    unavailable = SimpleNamespace(status=unknown)
     engine_api._dispatch_reserved_lead(runtime, fire, unavailable, 0)
     assert store.lead_delivery(key) == (ref, None)
     assert store.automation_fire(key) == fire
@@ -831,8 +1027,171 @@ def test_competing_completions_preserve_first_lead(queued_upload, monkeypatch):
         results = list(pool.map(finish, contenders))
     (winner,) = [result for result in results if result is not None]
     store.complete_lead_delivery(key, winner)
-    no_retry = SimpleNamespace(recover=lambda *_: pytest.fail("unexpected recovery"))
+    no_retry = SimpleNamespace(status=lambda *_: pytest.fail("unexpected recovery"))
     engine_api._dispatch_reserved_lead(runtime, fire, no_retry, 0)
     assert store.lead_delivery(key) == (ref, str(winner.lead_id))
     completed = store.automation_fire(key)
     assert completed.state == "completed" and completed.state_version == fire.state_version + 1
+
+
+def test_interrupted_capture_reenters_recovery_only(queued_upload):
+    runtime, fire, start, _, _ = queued_upload
+    start()
+    runtime.store = Store(runtime.store.path)
+    assert runtime.store.automation_fires_in_states(("pending_dispatch",)) == ()
+    assert runtime.store.automation_fires_in_states(
+        ("pending_dispatch",), include_lead_body=True
+    ) == (fire,)
+    observed = []
+
+    def status(recovery, remaining):
+        observed.append(recovery)
+        raise LeadCaptureUnavailable("no status yet")
+
+    engine_api._dispatch_automation_fires(
+        runtime, limit=1, lead_capture=SimpleNamespace(status=status)
+    )
+    assert len(observed) == 1
+    assert observed[0].upload is None
+    assert runtime.store.automation_fire(fire.fire_id).state == "pending_dispatch"
+
+
+def test_recovery_snapshot_excludes_late_writes_and_stale_dispatch(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    store = runtime.store
+    assert store.lead_recovery(fire) is None
+    start()
+    assert store.lead_recovery(replace(fire, state_version=fire.state_version + 1)) is None
+    recovery = store.lead_recovery(fire)
+    assert recovery.upload is None
+    with pytest.raises(LeadCaptureUnavailable, match="committed capture"):
+        Store(store.path).record_lead_upload(fire.fire_id, ref)
+    assert Store(store.path).lead_recovery(fire) == recovery
+    changed = store.transition_automation_fire(
+        fire_id=fire.fire_id,
+        expected_state=fire.state,
+        expected_version=fire.state_version,
+        next_state="manual_review",
+    )
+    assert store.lead_recovery(changed) is None
+    assert store.lead_recovery(fire) is None
+
+
+def test_active_capture_excludes_recovery(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    store = runtime.store
+    with store.source_locks((fire.message_id,)):
+        start()
+        refused = SimpleNamespace(status=lambda *_: pytest.fail("capture is still active"))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(engine_api._dispatch_reserved_lead, runtime, fire, refused, 0).result()
+        store.record_lead_upload(fire.fire_id, ref)
+    assert store.lead_recovery(fire).upload == ref
+
+
+def observation(ref, phase, generation, at):
+    return LeadObservation(
+        handoff_id=ref.handoff_id,
+        fence_generation=generation,
+        observed_at=at,
+        phase=phase,
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase", "generation", "has_upload"),
+    [
+        ("fenced_empty", 1, False),
+        ("fenced_empty", 3, True),
+        ("prepared", 2, False),
+        ("prepared", 1, True),
+        ("custodied", 2, False),
+        ("custodied", 3, True),
+        ("expired_unfenced", 2, False),
+        ("upload_possible", 2, True),
+    ],
+)
+def test_inconsistent_observation_stays_pending(queued_upload, phase, generation, has_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    if has_upload:
+        runtime.store.record_lead_upload(fire.fire_id, ref)
+    result = observation(ref, phase, generation, ref.recovery_deadline)
+    # An unexpected settle or resume has no implementation and fails the test.
+    adapter = SimpleNamespace(status=lambda *_: result)
+    engine_api._dispatch_reserved_lead(runtime, fire, adapter, 0)
+    assert runtime.store.automation_fire(fire.fire_id) == fire
+
+
+def test_unknown_upload_cannot_be_adopted(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    recovery = runtime.store.lead_recovery(fire)
+    status = observation(ref, "upload_possible", 1, ref.recovery_deadline)
+    with pytest.raises(LeadCaptureUnavailable, match="unrecognized upload"):
+        recovery.reconcile(SimpleNamespace(status=lambda *_: status), lambda: 1)
+
+
+@pytest.mark.parametrize("wrong_read", [0, 1])
+def test_wrong_handoff_never_confirms_loss(queued_upload, wrong_read):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    recovery = runtime.store.lead_recovery(fire)
+    readings = [
+        observation(ref, "expired_unfenced", 1, ref.recovery_deadline),
+        observation(ref, "fenced_empty", 2, ref.recovery_deadline),
+    ]
+    readings[wrong_read] = readings[wrong_read].model_copy(update={"handoff_id": uuid4()})
+    calls = []
+    adapter = SimpleNamespace(
+        status=lambda *_: readings.pop(0), settle=lambda *_: calls.append("settle")
+    )
+    with pytest.raises(LeadCaptureUnavailable, match="unexpected lead handoff"):
+        recovery.reconcile(adapter, lambda: 1)
+    assert len(calls) == wrong_read
+    assert runtime.store.automation_fire(fire.fire_id) == fire
+
+
+def test_bound_upload_uses_earlier_recovery_deadline(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    deadline = ref.captured_at + timedelta(seconds=20)
+    ref = ref.model_copy(update={"recovery_deadline": deadline})
+    runtime.store.record_lead_upload(fire.fire_id, ref)
+    recovery = runtime.store.lead_recovery(fire)
+    assert deadline < recovery.reservation.expires_at
+    readings = [
+        observation(ref, "upload_possible", 1, deadline - timedelta(microseconds=1)),
+        observation(ref, "upload_possible", 1, deadline),
+        observation(ref, "fenced_empty", 2, deadline),
+    ]
+    calls = []
+    adapter = SimpleNamespace(
+        status=lambda *_: readings.pop(0), settle=lambda *_: calls.append("settle")
+    )
+    assert recovery.reconcile(adapter, lambda: 1) is None
+    assert calls == []
+    assert recovery.reconcile(adapter, lambda: 1) == "capture_lost"
+    assert calls == ["settle"]
+    assert readings == []
+
+
+def test_recovery_ids_remain_bound_to_the_original_fire(queued_upload):
+    runtime, fire, start, ref, _ = queued_upload
+    start()
+    store = runtime.store
+    store.record_lead_upload(fire.fire_id, ref)
+    recovery = store.lead_recovery(fire)
+    assert recovery.upload == ref
+    identifiers = set(recovery.operations.model_dump().values())
+    intent = recovery.reservation.intent
+    assert len(identifiers) == 4
+    assert identifiers.isdisjoint({intent.job_id, intent.control_id, ref.job_id, ref.control_id})
+    other = Store(store.path)
+    assert other.lead_recovery(fire) == recovery
+    assert other.lead_recovery(replace(fire, fire_id=str(uuid4()))) is None
+    with other.connection() as db, pytest.raises(IntegrityError, match="FOREIGN KEY"):
+        db.execute(
+            "INSERT INTO lead_recovery_operations VALUES (?, ?)",
+            (str(uuid4()), recovery.operations.model_dump_json().encode()),
+        )

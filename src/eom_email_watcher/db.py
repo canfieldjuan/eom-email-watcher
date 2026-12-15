@@ -37,6 +37,8 @@ from .automation.lead_capture import (
     LeadCaptureTarget,
     LeadCaptureUnavailable,
     LeadDeliveryReceipt,
+    LeadRecovery,
+    LeadRecoveryOperations,
     LeadReservation,
     LeadUploadReference,
 )
@@ -833,6 +835,10 @@ CREATE TABLE IF NOT EXISTS lead_delivery_uploads (
         AND length(reference_json) BETWEEN 2 AND 1024
         AND json_valid(CAST(reference_json AS TEXT))),
     lead_id TEXT CHECK (length(lead_id) = 36)
+);
+CREATE TABLE IF NOT EXISTS lead_recovery_operations (
+    fire_id TEXT PRIMARY KEY REFERENCES lead_capture_intents(fire_id) ON DELETE CASCADE,
+    operations_json BLOB NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS automation_fires_delete_lead_intent
 AFTER DELETE ON automation_fires
@@ -9153,12 +9159,8 @@ class Store:
         with self.connection() as db:
             rows = db.execute(
                 f"""{_FIRE_SELECT}
-                LEFT JOIN lead_delivery_uploads AS upload ON upload.fire_id = f.fire_id
                 WHERE f.state IN ({placeholders})
-                  AND (lead.fire_id IS NULL OR (? AND (
-                      lead.capture_started_at IS NULL
-                      OR upload.fire_id IS NOT NULL
-                  )))
+                  AND (lead.fire_id IS NULL OR ?)
                 ORDER BY f.updated_at, f.fire_id LIMIT ?""",
                 (*normalized, include_lead_body, limit),
             ).fetchall()
@@ -9320,6 +9322,8 @@ class Store:
                 SELECT fire_id, ? FROM lead_capture_intents
                 WHERE fire_id = ? AND fence_generation = ?
                   AND json_extract(CAST(intent_json AS TEXT), '$.handoff_id') = ?
+                  AND NOT EXISTS (SELECT 1 FROM lead_recovery_operations AS recovery
+                                  WHERE recovery.fire_id = lead_capture_intents.fire_id)
                 ON CONFLICT (fire_id) DO NOTHING""",
                 (encoded, fire_id, reference.fence_generation, str(reference.handoff_id)),
             )
@@ -9338,6 +9342,47 @@ class Store:
         if row is None:
             return None
         return LeadUploadReference.model_validate_json(row["reference_json"]), row["lead_id"]
+
+    def lead_recovery(self, fire: AutomationFire) -> LeadRecovery | None:
+        """Freeze control IDs before the first status lookup, including on older captures."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT intent_json, fence_generation, reservation_expires_at,
+                          reference_json, operations_json
+                FROM automation_fires AS f
+                JOIN lead_capture_intents USING (fire_id)
+                LEFT JOIN lead_delivery_uploads USING (fire_id)
+                LEFT JOIN lead_recovery_operations USING (fire_id)
+                WHERE f.fire_id = ? AND f.state = 'pending_dispatch' AND f.state_version = ?
+                  AND capture_started_at IS NOT NULL""",
+                (fire.fire_id, fire.state_version),
+            ).fetchone()
+            if row is None:
+                return None
+            intent = LeadCaptureIntent.model_validate_json(row["intent_json"])
+            reservation = LeadReservation(
+                intent,
+                row["fence_generation"],
+                datetime.fromisoformat(row["reservation_expires_at"]),
+            )
+            upload = None
+            if row["reference_json"] is not None:
+                upload = LeadUploadReference.model_validate_json(row["reference_json"])
+            if row["operations_json"] is None:
+                operations = LeadRecoveryOperations(
+                    settle_job=uuid.uuid4(),
+                    settle_control=uuid.uuid4(),
+                    resume_job=uuid.uuid4(),
+                    resume_control=uuid.uuid4(),
+                )
+                db.execute(
+                    "INSERT INTO lead_recovery_operations (fire_id, operations_json) VALUES (?, ?)",
+                    (fire.fire_id, operations.model_dump_json().encode()),
+                )
+            else:
+                operations = LeadRecoveryOperations.model_validate_json(row["operations_json"])
+            return LeadRecovery(reservation, upload, operations)
 
     def complete_lead_delivery(self, fire_id: str, receipt: LeadDeliveryReceipt) -> None:
         """Bind the acknowledgement and finish the original fire in one transaction."""

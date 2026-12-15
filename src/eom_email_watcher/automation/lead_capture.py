@@ -150,6 +150,65 @@ class LeadCaptureUnavailable(RuntimeError):
     """A current reservation or source cannot be established."""
 
 
+class LeadRecoveryOperations(_Metadata):
+    settle_job: UUID4
+    settle_control: UUID4
+    resume_job: UUID4
+    resume_control: UUID4
+
+
+class LeadObservation(_Metadata):
+    """Projection of an exact, receiver-validated handoff and capture status."""
+
+    handoff_id: UUID4
+    fence_generation: _Revision
+    observed_at: AwareDatetime
+    phase: Literal["prepared", "expired_unfenced", "upload_possible", "custodied", "fenced_empty"]
+
+
+@dataclass(frozen=True)
+class LeadRecovery:
+    reservation: LeadReservation
+    upload: LeadUploadReference | None
+    operations: LeadRecoveryOperations
+
+    def reconcile(
+        self, adapter: LeadCaptureAdapter, remaining: Callable[[], float]
+    ) -> LeadDeliveryReceipt | Literal["capture_lost"] | None:
+        """Only an authoritative closed generation can prove pre-custody loss."""
+
+        def observe() -> LeadObservation:
+            status = adapter.status(self, remaining)
+            if status.handoff_id != self.reservation.intent.handoff_id:
+                raise LeadCaptureUnavailable("unexpected lead handoff")
+            return status
+
+        status = observe()
+        generation = self.reservation.fence_generation
+        # A bound upload can still win until the receiver closes admission.
+        if status.phase in ("expired_unfenced", "upload_possible"):
+            deadline = self.reservation.expires_at
+            if status.phase == "upload_possible":
+                if self.upload is None:
+                    raise LeadCaptureUnavailable("unrecognized upload")
+                deadline = min(deadline, self.upload.recovery_deadline)
+            if status.fence_generation != generation or status.observed_at < deadline:
+                return None
+            adapter.settle(self, status, remaining)
+            # Even a successful settle can race a custody commit. Read again.
+            status = observe()
+
+        if status.phase == "fenced_empty" and status.fence_generation == generation + 1:
+            return "capture_lost"
+        if (
+            status.phase == "custodied"
+            and self.upload is not None
+            and status.fence_generation in (generation, generation + 1)
+        ):
+            return adapter.resume(self, status, remaining)
+        return None
+
+
 class LeadCaptureAdapter(Protocol):
     def prepare(self, intent: LeadCaptureIntent, remaining: Callable[[], float]) -> LeadReservation:
         """Reserve the intent or raise LeadCaptureUnavailable, including on uncertainty."""
@@ -164,7 +223,15 @@ class LeadCaptureAdapter(Protocol):
     ) -> LeadDeliveryReceipt | None:
         """Consume one RAW capture, freezing its reference before any upload."""
 
-    def recover(
-        self, intent: LeadCaptureIntent, upload: LeadUploadReference, remaining: Callable[[], float]
+    def status(self, recovery: LeadRecovery, remaining: Callable[[], float]) -> LeadObservation:
+        """Reconcile the exact job first, then verify fresh scope and capture or raise."""
+
+    def settle(
+        self, recovery: LeadRecovery, status: LeadObservation, remaining: Callable[[], float]
+    ) -> None:
+        """Close the observed admission generation via the receiver writer."""
+
+    def resume(
+        self, recovery: LeadRecovery, status: LeadObservation, remaining: Callable[[], float]
     ) -> LeadDeliveryReceipt | None:
-        """Reconcile by reference and return the acknowledged lead, if available."""
+        """Recover the committed lead by reference under the observed fence."""
