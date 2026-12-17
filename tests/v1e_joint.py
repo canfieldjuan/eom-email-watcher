@@ -41,7 +41,7 @@ from eom_email_watcher.automation.lead_form import verify_lead_form
 from eom_email_watcher.config import add_sender, load_config
 from eom_email_watcher.db import Store
 
-PIN = "d12a8520dcd4ac6e5b0761572000062335924e00"
+PIN = "5cb940ae2e6f751e97b9640ca19e393da7265f8d"
 
 
 def pinned():
@@ -272,7 +272,15 @@ def pump(settings, port, now, body, fault, pipe):
             assert form.body == body
             return form
 
+        discovery_fault = fault == "discovery_error"
+
         def discover():
+            nonlocal discovery_fault
+
+            if discovery_fault:
+                discovery_fault = False
+                raise connect.ConnectError("DISCOVERY_FAILED", "synthetic discovery failure")
+
             from http.client import HTTPException
 
             from cryptography.exceptions import InvalidSignature
@@ -455,7 +463,7 @@ def serve(case, registration, child, crash, prior, purge, fault):
             raise SourceAuthenticationError()
 
         _CustodyHandoff.submit = refuse_submit
-    if fault == "uncertain_settle":
+    if fault in ("uncertain_settle", "lost_settle"):
         from v1e_receiver import Receiver, encode, unresolved
 
         original_post = Receiver.post
@@ -463,6 +471,9 @@ def serve(case, registration, child, crash, prior, purge, fault):
         def uncertain(self, job, req, raw):
             status, answer = original_post(self, job, req, raw)
             if req.operation == "settle":
+                if fault == "lost_settle":
+                    # The channel returns an unsigned error after the real write.
+                    raise ValueError("synthetic settlement reply failure")
                 return status, wire.response(job, encode(unresolved(req, "unknown")))
             return status, answer
 

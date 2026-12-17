@@ -528,7 +528,7 @@ def test_capture_cut(joint, queue, cut):
         assert queue.store.lead_delivery(fire)[1] == refs[0].lead_id
 
 
-@pytest.mark.parametrize("cut", ["uncertain_settle", "after_source"])
+@pytest.mark.parametrize("cut", ["uncertain_settle", "lost_settle", "after_source"])
 def test_settle_ack(joint, queue, cut):
     pair = joint.enroll(queue)
     fire = pair.sender.fire_id
@@ -548,19 +548,49 @@ def test_settle_ack(joint, queue, cut):
     assert queue.store.automation_fire(fire).reason == "capture_lost"
 
 
-def test_unverified_metadata_stays_pending(joint, queue):
+@pytest.mark.parametrize("damage", ["stamp", "request"])
+@pytest.mark.parametrize("cut", ["after_lead", "bound"])
+def test_damaged_metadata(joint, queue, cut, damage):
+    from datetime import timedelta
+
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    joint.run(pair, crash=cut)
+    ref, lead = queue.store.lead_delivery(fire)
+    assert lead is None
+    path = queue.store.path.parent / (str(ref.job_id) + ".job")
+    stamp, _, request = path.read_bytes().partition(b"\n")
+    broken = b"wrong\n" + request if damage == "stamp" else stamp + b"\n{"
+    path.write_bytes(broken)
+    pair.case["now"] = ref.recovery_deadline + timedelta(seconds=1)
+    trace, report = joint.run(pair, body=None)
+    again, repeated = joint.run(pair, body=None)
+    final = queue.store.automation_fire(fire)
+    print("V1e damaged", cut, damage, trace, again, final.state, final.reason)
+    if cut == "after_lead":
+        assert trace == (["status", "resume"], 0, False)
+        assert report[0] == (1, 1, 1)
+        assert queue.store.lead_delivery(fire) == (ref, report[1][0].lead_id)
+        assert final.state == "completed"
+    else:
+        assert trace == (["status", "settle", "status"], 0, False)
+        assert report == ((0, 0, 0), [])
+        assert queue.store.lead_delivery(fire) == (ref, None)
+        assert final.reason == "capture_lost"
+    assert again == "idle"
+    assert repeated == report
+    assert path.read_bytes() == broken
+
+
+def test_discovery_failure_stays_pending(joint, queue):
     pair = joint.enroll(queue)
     fire = pair.sender.fire_id
     joint.run(pair, crash="after_lead")
     ref, _ = queue.store.lead_delivery(fire)
-    path = queue.store.path.parent / (str(ref.job_id) + ".job")
-    original = path.read_bytes()
-    path.write_bytes(b"wrong\n" + original.partition(b"\n")[2])
-    trace, before = joint.run(pair, body=None)
+    trace, before = joint.run(pair, body=None, fault="discovery_error")
     assert trace == ([], 0, False)
     assert queue.store.automation_fire(fire).state == "pending_dispatch"
     assert queue.store.lead_delivery(fire) == (ref, None)
-    path.write_bytes(original)
     trace, after = joint.run(pair, body=None)
     assert trace == (["get", "status", "resume"], 0, False)
     assert before == after

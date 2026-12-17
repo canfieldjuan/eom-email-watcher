@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: canfieldjuan/connect-automate
-          ref: d12a8520dcd4ac6e5b0761572000062335924e00
+          ref: 5cb940ae2e6f751e97b9640ca19e393da7265f8d
           path: v1e-receiver-proof
           persist-credentials: false
       - name: Verify offline joint delivery and restart
@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: canfieldjuan/connect-automate
-          ref: d12a8520dcd4ac6e5b0761572000062335924e00
+          ref: 5cb940ae2e6f751e97b9640ca19e393da7265f8d
           path: v1e-receiver-proof
           persist-credentials: false
       - name: Verify offline joint delivery and restart

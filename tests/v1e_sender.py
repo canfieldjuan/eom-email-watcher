@@ -43,7 +43,7 @@ class UnverifiedReply(LeadCaptureUnavailable):
 
 
 class MetadataUnavailable(LeadCaptureUnavailable):
-    """The local request file could not be read. The SQLite reference remains."""
+    """The local request is unusable. The SQLite reference remains."""
 
 
 def require(ok):
@@ -175,8 +175,15 @@ class Sender:
         except OSError:
             raise MetadataUnavailable("upload metadata unavailable") from None
         stamp, _, metadata = frozen.partition(b"\n")
-        job = connect.restore_persisted_capability_job(self.client.capability, metadata)
-        require(stamp == identity(job, req).encode())
+        # Discovery errors must still stop recovery. Only local restore failures
+        # make the original GET unavailable for this pump.
+        capability = self.client.capability
+        try:
+            job = connect.restore_persisted_capability_job(capability, metadata)
+        except connect.ConnectError:
+            raise MetadataUnavailable("invalid upload metadata") from None
+        if stamp != identity(job, req).encode():
+            raise MetadataUnavailable("unbound upload metadata")
         return job
 
     def exchange(self, req, remaining, *, get=False, upload=None):
