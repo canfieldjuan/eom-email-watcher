@@ -36,6 +36,17 @@ jobs:
           uv run --no-sync pytest -o addopts= -sv
           tests/test_lead_capture_reservation.py tests/test_lead_form.py
           tests/test_lead_signed_delivery.py
+      - uses: actions/checkout@v7
+        with:
+          repository: canfieldjuan/connect-automate
+          ref: d12a8520dcd4ac6e5b0761572000062335924e00
+          path: v1e-receiver-proof
+          persist-credentials: false
+      - name: Verify offline joint delivery and restart
+        env:
+          EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -sv tests/test_lead_joint.py
 
   windows-operation-lock:
     runs-on: windows-latest
@@ -78,6 +89,17 @@ jobs:
           uv run --no-sync pytest -o addopts= -sv
           tests/test_lead_capture_reservation.py tests/test_lead_form.py
           tests/test_lead_signed_delivery.py
+      - uses: actions/checkout@v7
+        with:
+          repository: canfieldjuan/connect-automate
+          ref: d12a8520dcd4ac6e5b0761572000062335924e00
+          path: v1e-receiver-proof
+          persist-credentials: false
+      - name: Verify offline joint delivery and restart
+        env:
+          EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -sv tests/test_lead_joint.py
 
   windows-package:
     runs-on: windows-latest
