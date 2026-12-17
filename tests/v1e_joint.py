@@ -3,6 +3,8 @@
 import base64
 import os
 import subprocess
+import sys
+import tempfile
 from datetime import datetime, timedelta
 from hashlib import sha256
 from multiprocessing import get_context
@@ -143,15 +145,59 @@ def enroll(queue, *, second=False):
     return SimpleNamespace(sender=sender, case=case)
 
 
+def network_audit(event, args):
+    # Installed only in disposable children. Refusals cannot be swallowed by
+    # the transport or a provider fallback, including during crash tests.
+    if event in {"socket.connect", "socket.bind", "socket.sendto"}:
+        address = args[1]
+        if not isinstance(address, tuple) or address[0] != "127.0.0.1":
+            os._exit(86)
+    if (
+        event in {"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"}
+        and args[0] != "127.0.0.1"
+    ):
+        os._exit(86)
+
+
 def pump(settings, port, now, body, fault, pipe):
     pinned()
+    sys.addaudithook(network_audit)
+    temp = settings.db.parent / "temp"
+    temp.mkdir(mode=0o700, exist_ok=True)
+    tempfile.tempdir = str(temp)
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        os.environ[key] = str(temp)
+    instant = now
 
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return now
+            return instant
 
     class Interrupted(Sender):
+        def prepare(self, *args):
+            result = super().prepare(*args)
+            if fault == "after_prepare":
+                os._exit(85)
+            return result
+
+        def observe(self, *args):
+            nonlocal instant
+            result = super().observe(*args)
+            if fault == "expiry_wait":
+                instant = result.expires_at
+            return result
+
+        def capture(self, *args):
+            if fault == "after_claim":
+                os._exit(85)
+            return super().capture(*args)
+
+        def freeze(self, job, req):
+            super().freeze(job, req)
+            if fault == "before_reference" and req.operation == "upload":
+                os._exit(85)
+
         def resume(self, *args):
             receipt = super().resume(*args)
             if fault == "before_completion":
@@ -276,9 +322,7 @@ def run(pair, *, crash=None, fault=None, body=BODY, prior=None, purge=False):
     reg = directory / "receiver.json"
     parent, child = ctx.Pipe()
     result, out = ctx.Pipe(duplex=False)
-    receiver = ctx.Process(
-        target=serve, args=(pair.case, reg, child, crash, prior, purge, fault == "malformed")
-    )
+    receiver = ctx.Process(target=serve, args=(pair.case, reg, child, crash, prior, purge, fault))
     processes = [receiver]
     try:
         receiver.start()
@@ -292,13 +336,15 @@ def run(pair, *, crash=None, fault=None, body=BODY, prior=None, purge=False):
         processes.append(sender)
         out.close()
         sender.join(30)
-        assert (
-            sender.exitcode
-            == {None: 0, "malformed": 0, "late": 0, "before_completion": 82, "before_post": 83}[
-                fault
-            ]
-        )
-        trace = None if fault == "before_post" else result.recv()
+        expected_exit = {
+            "before_completion": 82,
+            "before_post": 83,
+            "after_prepare": 85,
+            "after_claim": 85,
+            "before_reference": 85,
+        }.get(fault, 0)
+        assert sender.exitcode == expected_exit
+        trace = None if expected_exit in (83, 85) else result.recv()
         report = None
         if crash is None:
             parent.send("stop")
@@ -314,12 +360,28 @@ def run(pair, *, crash=None, fault=None, body=BODY, prior=None, purge=False):
             pair.sender.source,
             pair.case["signer"],
             b"synthetic-token",
+            b"DKIM-Signature:",
+            b"lead.source.admission",
+            b"PRIVATE KEY",
+            b"Bearer ",
+        ]
+        markers += [
+            base64.b64encode(key) for key in (s.caller, pair.sender.source, pair.case["signer"])
         ]
         for path in s.db.parent.rglob("*"):
             if path.is_file():
                 data = path.read_bytes()
                 if any(marker in data for marker in markers):
                     pytest.fail("sender stored synthetic content or key material", pytrace=False)
+        print(
+            "V1e workers",
+            sender.pid,
+            sender.exitcode,
+            receiver.pid,
+            receiver.exitcode,
+            "requests",
+            trace[0] if isinstance(trace, tuple) else "interrupted-or-idle",
+        )
         return trace, report
     finally:
         for proc in processes:
@@ -345,13 +407,14 @@ def prior_input(pair):
     return resign(value, Ed25519PrivateKey.from_private_bytes(pair.sender.source))
 
 
-def serve(case, registration, child, crash, prior, purge, malformed):
+def serve(case, registration, child, crash, prior, purge, fault):
     from connect_automate.lead_intake.content import SourceContent
     from connect_automate.lead_intake.source import SourceIdentity, parse_untrusted_source
     from test_lead_custody_store import RESERVATION, managed_operation, managed_request
     from v1e_fixture import opened
 
     pinned()
+    sys.addaudithook(network_audit)
     intent = case["scope"]["intent"]
     if prior:
         value = parse_untrusted_source(prior).model_dump(by_alias=True)
@@ -373,7 +436,39 @@ def serve(case, registration, child, crash, prior, purge, malformed):
         assert SourceContent(owner, clock=lambda: NOW).purge_message(
             SourceIdentity.model_validate(intent["source"]), cutoff=NOW
         )
-    if malformed:
+    if fault == "refused_before_bind":
+        from v1e_receiver import Receiver, SourceAuthenticationError
+
+        original_recheck = Receiver.recheck
+
+        def refuse_upload(self, req, owner, db):
+            if req.operation == "upload" and owner == "source":
+                raise SourceAuthenticationError()
+            return original_recheck(self, req, owner, db)
+
+        Receiver.recheck = refuse_upload
+    if fault == "refused_after_bind":
+        from connect_automate.lead_intake.custody_handoff import _CustodyHandoff
+        from v1e_receiver import SourceAuthenticationError
+
+        def refuse_submit(self, *, request, raw_source_bytes):
+            raise SourceAuthenticationError()
+
+        _CustodyHandoff.submit = refuse_submit
+    if fault == "uncertain_settle":
+        from v1e_receiver import Receiver, encode, unresolved
+
+        original_post = Receiver.post
+
+        def uncertain(self, job, req, raw):
+            status, answer = original_post(self, job, req, raw)
+            if req.operation == "settle":
+                return status, wire.response(job, encode(unresolved(req, "unknown")))
+            return status, answer
+
+        Receiver.post = uncertain
+
+    if fault == "malformed":
         from v1e_receiver import Receiver
 
         post = Receiver.post

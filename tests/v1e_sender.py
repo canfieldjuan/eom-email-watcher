@@ -34,6 +34,18 @@ class DeliveryConflict(LeadCaptureUnavailable):
     """The receiver retained another winner. Preserve the pending upload."""
 
 
+class UnresolvedDelivery(LeadCaptureUnavailable):
+    """A verified, non-conflict unresolved result for this request."""
+
+
+class UnverifiedReply(LeadCaptureUnavailable):
+    """The attempted operation has no usable reply."""
+
+
+class MetadataUnavailable(LeadCaptureUnavailable):
+    """The local request file could not be read. The SQLite reference remains."""
+
+
 def require(ok):
     if not ok:
         raise LeadCaptureUnavailable("unbound lead response")
@@ -79,7 +91,7 @@ def admit(result, req):
     if answer.status == "unresolved":
         if answer.code == "conflict":
             raise DeliveryConflict("lead conflict")
-        raise LeadCaptureUnavailable("unresolved delivery")
+        raise UnresolvedDelivery("unresolved delivery")
     require(answer.scope == req.scope)
     require(answer.capture == (None if req.operation == "prepare" else req.payload.capture))
     if answer.workflow is not None:
@@ -148,8 +160,21 @@ class Sender:
         except FileExistsError:
             require(path.read_bytes() == frozen)
 
+        # Also sync the entry on retry after an interrupted directory flush.
+        # Windows has no POSIX directory fsync. Recovery tolerates a lost entry.
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
     def restore(self, req):
-        stamp, _, metadata = self.metadata(req).read_bytes().partition(b"\n")
+        try:
+            frozen = self.metadata(req).read_bytes()
+        except OSError:
+            raise MetadataUnavailable("upload metadata unavailable") from None
+        stamp, _, metadata = frozen.partition(b"\n")
         job = connect.restore_persisted_capability_job(self.client.capability, metadata)
         require(stamp == identity(job, req).encode())
         return job
@@ -176,7 +201,7 @@ class Sender:
                     return "missing"
                 raise
             except (InvalidSignature, HTTPException, ValueError, httpx.TransportError):
-                raise LeadCaptureUnavailable("unverified transport") from None
+                raise UnverifiedReply("unverified transport") from None
             answer = observation(update, req, get)
             remaining()
             return answer
@@ -245,7 +270,12 @@ class Sender:
         capture = None
         if recovery.upload is not None:
             upload = delivery_request(reservation.intent, recovery.upload, "upload")
-            previous = self.exchange(upload, remaining, get=True)
+            try:
+                previous = self.exchange(upload, remaining, get=True)
+            except (UnresolvedDelivery, MetadataUnavailable):
+                # Neither proves whether binding committed. Probe exactly as for
+                # an unfinished mapping. Never infer loss from the lookup alone.
+                previous = None
             if previous != "missing":
                 capture = upload.payload.capture.model_dump()
             if previous is None:
@@ -273,7 +303,12 @@ class Sender:
         request = control(
             intent, self.route, "settle", status.fence_generation, capture, recovery.operations
         )
-        self.exchange(request, remaining)
+        try:
+            self.exchange(request, remaining)
+        except (UnresolvedDelivery, UnverifiedReply):
+            # A settlement may have committed before the reply became unusable.
+            # Reconcile always requires a new authenticated status, even on success.
+            return
 
     def resume(self, recovery, status, remaining):
         require(status.phase == "custodied")

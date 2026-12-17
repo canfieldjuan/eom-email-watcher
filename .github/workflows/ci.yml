@@ -47,6 +47,41 @@ jobs:
           EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
           PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
         run: uv run --no-sync pytest -o addopts= -sv tests/test_lead_joint.py
+      - name: Verify both wheel inventories and offline Automate entry point
+        env:
+          EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -sv tests/v1e_package.py
+      - name: Preserve rule, attachment and followed-body behavior
+        run: >-
+          uv run --no-sync pytest -o addopts= -v
+          tests/test_automation_rules.py::test_rule_cas_noop_and_atomic_analysis_create_one_durable_fire
+          tests/test_automation_rules.py::test_empty_root_part_id_creates_a_source_verified_fire_and_attempt
+          tests/test_db.py::test_attachment_inventory_replaces_in_order_and_is_purged_with_message
+          tests/test_thread_bodies.py::test_unfollow_deletes_body_and_sets_durable_checkpoint
+          tests/test_thread_bodies.py::test_bodyless_old_or_unfollowed_message_is_never_fetched
+      - name: Replay pinned custody, writer and authority orderings
+        env:
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: >-
+          uv run --no-sync pytest -o addopts= -v
+          v1e-receiver-proof/tests/test_lead_custody_status_process.py::test_v12_native_admission_settlement_orders
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_two_process_writer_orders
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_wait_rechecks_time_and_capacity
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_unbound_capture_horizon_orders
+          v1e-receiver-proof/tests/test_lead_custody_store.py::test_managed_late_purge_preserves_newer_capture
+          v1e-receiver-proof/tests/test_lead_form_record.py::test_independent_writers_serialize_on_one_physical_source
+          v1e-receiver-proof/tests/test_lead_form_record.py::test_each_physical_source_component_participates_in_uniqueness
+          v1e-receiver-proof/tests/test_lead_custody_composition.py::test_managed_requires_no_actions_anywhere
+          v1e-receiver-proof/tests/test_lead_host_composition.py::test_request_scope_denial_before_source_mutation
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_wire_refusals
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_startup
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_interrupted_control
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_revoke_at_commit
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_custody_changes_while_waiting
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_journal_cannot_cross_scopes
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_verified_endpoint_replaced_before_upload
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_rotation_and_restart
 
   windows-operation-lock:
     runs-on: windows-latest
@@ -100,6 +135,41 @@ jobs:
           EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
           PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
         run: uv run --no-sync pytest -o addopts= -sv tests/test_lead_joint.py
+      - name: Verify both wheel inventories and offline Automate entry point
+        env:
+          EW_V1E_RECEIVER: ${{ github.workspace }}/v1e-receiver-proof
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: uv run --no-sync pytest -o addopts= -sv tests/v1e_package.py
+      - name: Preserve rule, attachment and followed-body behavior
+        run: >-
+          uv run --no-sync pytest -o addopts= -v
+          tests/test_automation_rules.py::test_rule_cas_noop_and_atomic_analysis_create_one_durable_fire
+          tests/test_automation_rules.py::test_empty_root_part_id_creates_a_source_verified_fire_and_attempt
+          tests/test_db.py::test_attachment_inventory_replaces_in_order_and_is_purged_with_message
+          tests/test_thread_bodies.py::test_unfollow_deletes_body_and_sets_durable_checkpoint
+          tests/test_thread_bodies.py::test_bodyless_old_or_unfollowed_message_is_never_fetched
+      - name: Replay pinned custody, writer and authority orderings
+        env:
+          PYTHONPATH: ${{ github.workspace }}/v1e-receiver-proof/src
+        run: >-
+          uv run --no-sync pytest -o addopts= -v
+          v1e-receiver-proof/tests/test_lead_custody_status_process.py::test_v12_native_admission_settlement_orders
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_two_process_writer_orders
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_wait_rechecks_time_and_capacity
+          v1e-receiver-proof/tests/test_lead_custody_races.py::test_managed_unbound_capture_horizon_orders
+          v1e-receiver-proof/tests/test_lead_custody_store.py::test_managed_late_purge_preserves_newer_capture
+          v1e-receiver-proof/tests/test_lead_form_record.py::test_independent_writers_serialize_on_one_physical_source
+          v1e-receiver-proof/tests/test_lead_form_record.py::test_each_physical_source_component_participates_in_uniqueness
+          v1e-receiver-proof/tests/test_lead_custody_composition.py::test_managed_requires_no_actions_anywhere
+          v1e-receiver-proof/tests/test_lead_host_composition.py::test_request_scope_denial_before_source_mutation
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_wire_refusals
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_startup
+          v1e-receiver-proof/tests/test_v1e_receiver.py::test_interrupted_control
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_revoke_at_commit
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_custody_changes_while_waiting
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_journal_cannot_cross_scopes
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_verified_endpoint_replaced_before_upload
+          v1e-receiver-proof/tests/test_v1e_authority.py::test_rotation_and_restart
 
   windows-package:
     runs-on: windows-latest
