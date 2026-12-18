@@ -437,3 +437,208 @@ def test_dispatch_deadline(joint, tmp_path, monkeypatch, before, after):
         sender.exchange(req, lambda: next(budgets))
     start = 100 + min(int(before * 1e9), v1e_sender.WINDOW_NS)
     assert seen == [start, min(start, 100 + int(after * 1e9))]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "refused_before_bind",
+        "refused_after_bind",
+        "missing_unbound",
+        "missing_bound",
+        "missing_committed",
+    ],
+)
+def test_lookup_recovery(joint, queue, scenario):
+    from datetime import datetime, timedelta
+
+    from test_lead_custody_store import RESERVATION
+
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    if scenario.startswith("refused"):
+        trace, report = joint.run(pair, fault=scenario)
+        assert trace == (["prepare", "status", "upload"], 1, False)
+        assert report == ((0, 0, 0), [])
+    elif scenario == "missing_unbound":
+        joint.run(pair, fault="before_post")
+    else:
+        joint.run(pair, crash="bound" if scenario == "missing_bound" else "after_lead")
+    ref, lead = queue.store.lead_delivery(fire)
+    assert lead is None
+    checks = ["get"]
+    if scenario.startswith("missing"):
+        # Model loss of the directory entry independently of the durable SQLite row.
+        path = queue.store.path.parent / (str(ref.job_id) + ".job")
+        path.rename(path.with_suffix(".unlinked"))
+        checks = []
+    checks.append("status")
+    if scenario == "missing_committed":
+        trace, (counts, refs) = joint.run(pair, body=None)
+        assert trace == (checks + ["resume"], 0, False)
+        assert counts == (1, 1, 1)
+        assert queue.store.lead_delivery(fire) == (ref, refs[0].lead_id)
+        return
+    if scenario in ("refused_before_bind", "missing_unbound"):
+        checks.append("status")
+        deadline = datetime.fromisoformat(RESERVATION)
+    else:
+        deadline = ref.recovery_deadline
+    pair.case["now"] = deadline - timedelta(microseconds=1)
+    early, _ = joint.run(pair, body=None)
+    assert queue.store.automation_fire(fire).state == "pending_dispatch"
+    pair.case["now"] = deadline + timedelta(microseconds=1)
+    trace, report = joint.run(pair, body=None)
+    final = queue.store.automation_fire(fire)
+    print("V1e lookup", scenario, early, trace, final.state, final.reason)
+    assert early == (checks, 0, False)
+    assert trace == (checks + ["settle"] + checks, 0, False)
+    assert report == ((0, 0, 0), [])
+    assert final.reason == "capture_lost"
+    assert queue.store.lead_delivery(fire) == (ref, None)
+
+
+@pytest.mark.parametrize("cut", ["after_prepare", "after_claim", "before_reference", "expiry_wait"])
+def test_capture_cut(joint, queue, cut):
+    from datetime import datetime
+
+    from test_lead_custody_store import RESERVATION
+
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    intent, _ = queue.store.lead_capture_intent(fire)
+    trace, report = joint.run(pair, fault=cut)
+    assert report == ((0, 0, 0), [])
+    assert queue.store.lead_delivery(fire) is None
+    started = cut in ("after_claim", "before_reference")
+    assert queue.store.lead_capture_intent(fire) == (intent, started)
+    if cut == "expiry_wait":
+        assert trace == (["prepare", "status"], 0, False)
+        return
+    if started:
+        pair.case["now"] = datetime.fromisoformat(RESERVATION)
+        trace, after = joint.run(pair, body=None)
+        assert trace == (["status", "settle", "status"], 0, False)
+        assert queue.store.automation_fire(fire).reason == "capture_lost"
+        assert after == report
+    else:
+        trace, (counts, refs) = joint.run(pair)
+        assert trace == (["prepare", "status", "upload", "resume"], 1, False)
+        assert counts == (1, 1, 1)
+        assert queue.store.lead_delivery(fire)[1] == refs[0].lead_id
+
+
+@pytest.mark.parametrize("cut", ["uncertain_settle", "lost_settle", "after_source"])
+def test_settle_ack(joint, queue, cut):
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    joint.run(pair, crash="bound")
+    ref, _ = queue.store.lead_delivery(fire)
+    pair.case["now"] = ref.recovery_deadline
+    if cut == "after_source":
+        trace, _ = joint.run(pair, body=None, crash=cut)
+        assert trace[0][:3] == ["get", "status", "settle"]
+        assert queue.store.automation_fire(fire).state == "pending_dispatch"
+        trace, report = joint.run(pair, body=None)
+        assert trace == (["get", "status"], 0, False)
+    else:
+        trace, report = joint.run(pair, body=None, fault=cut)
+        assert trace == (["get", "status", "settle", "get", "status"], 0, False)
+    assert report == ((0, 0, 0), [])
+    assert queue.store.automation_fire(fire).reason == "capture_lost"
+
+
+@pytest.mark.parametrize("damage", ["stamp", "request"])
+@pytest.mark.parametrize("cut", ["after_lead", "bound"])
+def test_damaged_metadata(joint, queue, cut, damage):
+    from datetime import timedelta
+
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    joint.run(pair, crash=cut)
+    ref, lead = queue.store.lead_delivery(fire)
+    assert lead is None
+    path = queue.store.path.parent / (str(ref.job_id) + ".job")
+    stamp, _, request = path.read_bytes().partition(b"\n")
+    broken = b"wrong\n" + request if damage == "stamp" else stamp + b"\n{"
+    path.write_bytes(broken)
+    pair.case["now"] = ref.recovery_deadline + timedelta(seconds=1)
+    trace, report = joint.run(pair, body=None)
+    again, repeated = joint.run(pair, body=None)
+    final = queue.store.automation_fire(fire)
+    print("V1e damaged", cut, damage, trace, again, final.state, final.reason)
+    if cut == "after_lead":
+        assert trace == (["status", "resume"], 0, False)
+        assert report[0] == (1, 1, 1)
+        assert queue.store.lead_delivery(fire) == (ref, report[1][0].lead_id)
+        assert final.state == "completed"
+    else:
+        assert trace == (["status", "settle", "status"], 0, False)
+        assert report == ((0, 0, 0), [])
+        assert queue.store.lead_delivery(fire) == (ref, None)
+        assert final.reason == "capture_lost"
+    assert again == "idle"
+    assert repeated == report
+    assert path.read_bytes() == broken
+
+
+def test_discovery_failure_stays_pending(joint, queue):
+    pair = joint.enroll(queue)
+    fire = pair.sender.fire_id
+    joint.run(pair, crash="after_lead")
+    ref, _ = queue.store.lead_delivery(fire)
+    trace, before = joint.run(pair, body=None, fault="discovery_error")
+    assert trace == ([], 0, False)
+    assert queue.store.automation_fire(fire).state == "pending_dispatch"
+    assert queue.store.lead_delivery(fire) == (ref, None)
+    trace, after = joint.run(pair, body=None)
+    assert trace == (["get", "status", "resume"], 0, False)
+    assert before == after
+    assert queue.store.lead_delivery(fire) == (ref, before[1][0].lead_id)
+
+
+def test_directory_sync(joint, monkeypatch, tmp_path):
+    import stat
+    from types import SimpleNamespace
+
+    import test_lead_custody_protocol as vec
+    import v1e_sender
+
+    cap = joint.wire.capability(
+        joint.wire.manifest(joint.cp.RouteReference.model_validate(vec.route())), 32123, "x" * 43
+    )
+    req = joint.cp.parse_untrusted_request(vec.wire(vec.request()))
+    job, _ = joint.wire.prepare(cap, req)
+    sender = joint.Sender(
+        SimpleNamespace(path=tmp_path / "db"), None, None, None, None, None, None, None, None
+    )
+    seen = []
+    sync = os.fsync
+
+    def record(fd):
+        seen.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        sync(fd)
+
+    monkeypatch.setattr(v1e_sender.os, "fsync", record)
+    sender.freeze(job, req)
+    sender.freeze(job, req)
+    assert seen == ([False, True, True] if os.name == "posix" else [False])
+
+
+def test_loopback_only(joint, monkeypatch):
+    from types import SimpleNamespace
+
+    def stop(code):
+        raise SystemExit(code)
+
+    # Synthetic audit events only. No resolver, socket or external destination.
+    monkeypatch.setattr(joint, "os", SimpleNamespace(_exit=stop))
+    for event in ("socket.connect", "socket.bind", "socket.sendto"):
+        joint.network_audit(event, (None, ("127.0.0.1", 1)))
+        for wrong in (("192.0.2.1", 1), ["127.0.0.1", 1]):
+            with pytest.raises(SystemExit):
+                joint.network_audit(event, (None, wrong))
+    for event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+        joint.network_audit(event, ("127.0.0.1",))
+        with pytest.raises(SystemExit):
+            joint.network_audit(event, ("fixture.invalid",))

@@ -6,7 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import pytest
 import tomlkit
@@ -21,6 +21,7 @@ from PyInstaller.archive.readers import pkg_archive_contents
 from smoke_packaged_engine import ENGINE_TIMEOUT_SECONDS, _request, _snapshot_admission_token
 from test_config import write_config
 from test_lead_capture_reservation import SENDER, body_rule, selected_message
+from v1e_inventory import check_inventory
 
 from eom_email_watcher.windows_engine_payload import verify_packaged_runtime
 
@@ -44,19 +45,7 @@ def test_no_fixture_modules_or_data(binary):
     if os.name == "nt":
         entries.update(entry.path for entry in verify_packaged_runtime(binary).files)
     assert {"eom_email_watcher.engine_api", "eom_email_watcher.automation.lead_capture"} <= entries
-    fixtures = {
-        "test_lead_capture_reservation",
-        "test_lead_form",
-        "test_lead_raw_capture",
-        "test_lead_signed_delivery",
-        "lead_packaged_proof",
-    }
-    included = set()
-    for entry in entries:
-        path = PurePosixPath(entry.replace("\\", "/"))
-        assert path.name != "lead_form_signed.json"
-        included.update(fixtures.intersection(path.name.split(".")))
-    assert not included
+    check_inventory(entries)
 
 
 def test_packaged_intake_stays_off(binary, tmp_path, monkeypatch):
@@ -150,7 +139,7 @@ def test_packaged_intake_stays_off(binary, tmp_path, monkeypatch):
     original = config.read_bytes()
     for operation in ("automation.rules.put", "automation.rules.put_watched"):
         refused(operation, {"definition": body_rule().model_dump()}, "invalid_rule")
-    for option in ("synthetic_admission", "fixture_dkim_resolver"):
+    for option in ("synthetic_admission", "fixture_dkim_resolver", "v1e_receiver"):
         refused("settings.update", {option: True}, "invalid_request")
         flag = "--" + option.replace("_", "-")
         result = subprocess.run(
@@ -163,7 +152,7 @@ def test_packaged_intake_stays_off(binary, tmp_path, monkeypatch):
         assert result.returncode == 2 and flag.encode() in result.stderr
         assert rows() == baseline
     assert config.read_bytes() == original
-    for name in ("synthetic_admission", "fixture_dkim_resolver"):
+    for name in ("synthetic_admission", "fixture_dkim_resolver", "v1e_receiver"):
         monkeypatch.setenv(BUILD_PROFILE_ENVIRONMENT, name)
         with pytest.raises(SidecarBuildError):
             determine_build_profile()
@@ -175,6 +164,7 @@ def test_packaged_intake_stays_off(binary, tmp_path, monkeypatch):
     config.write_bytes(original)
     env.update(EW_V1D_RECEIVER_PROOF="1", EW_SYNTHETIC_ADMISSION="1", EW_FIXTURE_DKIM_RESOLVER="1")
     pump()
+    env["EW_V1E_RECEIVER"] = str(home)
     # Seed the control from outside. Even with test flags, the production
     # pump must leave an actual internal body fire and its one intent untouched.
     fire_id = store.admit_lead_body(**args)
