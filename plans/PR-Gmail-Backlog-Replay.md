@@ -1,7 +1,7 @@
 # Gmail backlog: each check must stay within its batch
 
-Status: **PROPOSED CONTRACT. Not accepted. No code has been written.**
-Implementation starts in a separate PR only after the operator accepts this.
+Status: **ACCEPTED CONTRACT.** The operator accepted B1–B4 as written at `d998aef`
+on 2026-12-31: "I accept". Implementation is a separate change.
 
 Complements [#145](PR-Poll-Backlog-145.md), whose accepted text says to
 reproduce and amend if provider throttling blocks progress. Its cadence, status
