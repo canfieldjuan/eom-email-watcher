@@ -81,6 +81,9 @@ class MailboxChanges:
     locations: Mapping[str, FolderObservation] = field(default_factory=dict)
     # A bounded poll can leave later events unread; it cannot authorize retention.
     drained: bool = True
+    # Ids an earlier batch returned whose later change could admit them now. They
+    # share the batch's limit; any other id outside the batch is never fetched.
+    revisit_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
