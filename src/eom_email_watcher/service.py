@@ -2551,6 +2551,7 @@ class Watcher:
             retention_cutoff=retention_cutoff,
             folders=folders,
             known_locations=changes.locations,
+            revisit_ids=changes.revisit_ids,
             dry_run=dry_run,
             dry_run_messages=dry_run_messages,
         )
@@ -2561,6 +2562,7 @@ class Watcher:
                 provider=self.mailbox.provider,
                 account_id=self.mailbox.account_id,
                 mailbox_identity_key=mailbox_identity_key,
+                drained=changes.drained,
             )
         sent_added, sent_complete, sent_poll_state = self._poll_sent_folder(
             mailbox_identity_key=mailbox_identity_key,
@@ -2619,16 +2621,18 @@ class Watcher:
         known_locations: Mapping[str, FolderObservation],
         dry_run: bool,
         dry_run_messages: list[PendingMessage],
+        revisit_ids: Iterable[str] = (),
     ) -> int:
         """Admit and capture one folder's changed messages; return how many were added.
 
-        An id that arrives with a folder observation but outside the batch (a Gmail
-        continuation replays its prefix) is handled like any other: known or new.
+        An id outside the batch (a Gmail continuation replays its prefix) records its
+        folder observation when known. When not known it is fetched only if the adapter
+        names it in revisit_ids, so replay never adds provider requests.
         """
         folder_observed_at = datetime.now(UTC)
         added = 0
-        batch = set(message_ids)
-        candidates = (*message_ids, *(i for i in known_locations if i not in batch))
+        fetchable = dict.fromkeys((*message_ids, *revisit_ids))
+        candidates = (*fetchable, *(i for i in known_locations if i not in fetchable))
         for provider_message_id in candidates:
             if not self.store.source_start(
                 provider=self.mailbox.provider,
@@ -2655,6 +2659,8 @@ class Watcher:
                         folders=folders,
                         observed=hint,
                     )
+                continue
+            if provider_message_id not in fetchable:
                 continue
             hint = known_locations.get(provider_message_id)
             if hint is not None and hint.complete and not (hint.locations & folders):
@@ -2947,11 +2953,14 @@ class Watcher:
                 retention_cutoff=retention_cutoff,
                 folders=folders,
                 known_locations=changes.locations,
+                revisit_ids=changes.revisit_ids,
                 dry_run=dry_run,
                 dry_run_messages=dry_run_messages,
             )
             if not dry_run:
-                self.store.set_folder_state(changes.cursor, at=checked_at, **folder_scope)
+                self.store.set_folder_state(
+                    changes.cursor, at=checked_at, drained=changes.drained, **folder_scope
+                )
             poll_state = "unknown" if recovered else "drained" if changes.drained else "pending"
             return added, changes.drained, poll_state
         except MailboxError as exc:

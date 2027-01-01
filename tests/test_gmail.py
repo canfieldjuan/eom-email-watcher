@@ -19,7 +19,7 @@ from eom_email_watcher.gmail import (
     parse_metadata,
     resolve_gmail_credentials_file,
 )
-from eom_email_watcher.mailbox import FolderObservation, MailboxMessageInvalid
+from eom_email_watcher.mailbox import FolderObservation, MailboxChanges, MailboxMessageInvalid
 
 
 def test_gmail_operation_timeout_reaches_authorized_transport() -> None:
@@ -164,7 +164,7 @@ def test_parse_metadata_rejects_malformed_label_ids(label_ids: object) -> None:
 
 def test_gmail_implements_normalized_mailbox_change_and_content_contract() -> None:
     gateway = GmailGateway(None)
-    gateway._history_changes = lambda cursor: (["m1", "m2"], "next-cursor", {}, True)
+    gateway._history_changes = lambda cursor: MailboxChanges(("m1", "m2"), "next-cursor")
     gateway.search_since = lambda addresses, since: ["recovered"]
     gateway.profile_history_id = lambda: "recovery-cursor"
     gateway._full_message = lambda message_id: {
@@ -2082,6 +2082,8 @@ def test_truncated_history_never_returns_confirmed_observations(monkeypatch, tai
     assert first.message_ids == ("m",)
     assert first.cursor.startswith(gmail_module.HISTORY_CONTINUATION_PREFIX)
     assert first.locations["m"].complete is False
+    # The new id and the later change to "m" are two reads, so both fit one batch.
+    monkeypatch.setattr(gmail_module, "MAX_INCREMENTAL_MESSAGE_IDS", 2)
     second = gateway.changes_since(first.cursor)
     assert second.locations["m"].complete is (tail != "partial")
     assert second.cursor == "300"

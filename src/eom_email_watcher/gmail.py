@@ -65,7 +65,8 @@ from .text import within_utf8_bytes
 SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",)
 TOKEN_LOCK_TIMEOUT_SECONDS = 30
 GMAIL_AUTHORIZATION_TIMEOUT_SECONDS = 300
-# Each unique history ID requires a metadata request before exact sender gating.
+# Each unique history ID, and each one read again after a later change, requires a
+# metadata request before exact sender gating.
 MAX_INCREMENTAL_MESSAGE_IDS = 200
 MAX_HISTORY_CONTINUATION_BYTES = 4096
 MAX_HISTORY_CONTINUATION_OFFSET = 50_000
@@ -655,6 +656,24 @@ GMAIL_METADATA_HEADERS = [
 ]
 # Gmail system labels that are admitted folders (contract D-scope).
 GMAIL_LOCATION_LABELS = {"INBOX": INBOX_LOCATION, "SENT": SENT_LOCATION}
+# Gmail's own labels that neither place a message in an admitted folder nor can be
+# selected for admission. Any label not named here may admit a message.
+GMAIL_NEVER_ADMITTING_LABELS = frozenset(
+    {
+        "TRASH",
+        "SPAM",
+        "UNREAD",
+        "STARRED",
+        "IMPORTANT",
+        "DRAFT",
+        "CHAT",
+        "CATEGORY_PERSONAL",
+        "CATEGORY_SOCIAL",
+        "CATEGORY_PROMOTIONS",
+        "CATEGORY_UPDATES",
+        "CATEGORY_FORUMS",
+    }
+)
 
 
 class _HistoryFolderObservations:
@@ -692,6 +711,20 @@ class _HistoryFolderObservations:
             )
             for message_id, observation in self._hints.items()
         }
+
+
+def _event_could_admit(added: dict[str, Any]) -> bool:
+    """Whether a history event may admit a message that an earlier read did not.
+
+    An event that names no added labels, such as a message addition, always may.
+    """
+    labels = added.get("labelIds")
+    if not isinstance(labels, list) or not labels:
+        return True
+    return any(
+        not isinstance(label, str) or label not in GMAIL_NEVER_ADMITTING_LABELS
+        for label in labels
+    )
 
 
 def recovery_folder_query(folders: frozenset[str]) -> str:
@@ -1154,18 +1187,20 @@ class GmailGateway:
             ) from exc
 
     def history_message_ids(self, start_history_id: str) -> tuple[list[str], str]:
-        ids, newest, _locations, _drained = self._history_changes(start_history_id)
-        return ids, newest
+        changes = self._history_changes(start_history_id)
+        return list(changes.message_ids), changes.cursor
 
-    def _history_changes(
-        self, start_history_id: str
-    ) -> tuple[list[str], str, dict[str, FolderObservation], bool]:
+    def _history_changes(self, start_history_id: str) -> MailboxChanges:
         """The changed ids, the newest cursor, and each record's admitted folders.
 
         A history record says which folders a message was added to, so a known
         id's change travels with it and needs no fetch (plan step 6). The
         observations may name ids outside the returned batch: those of the prefix
         a continuation replays, whose later events would otherwise be lost.
+
+        A prefix id is named for another read only when an event after the prefix
+        could admit it. Those reads and the new ids share one limit
+        (plans/PR-Gmail-Backlog-Replay.md B1, B2).
         """
         request_start_history_id, skip_unique_ids, expected_prefix_digest = (
             _decode_history_cursor(start_history_id)
@@ -1174,6 +1209,24 @@ class GmailGateway:
         hints = _HistoryFolderObservations()
         seen_ids: set[str] = set()
         ordered_unique_ids: list[str] = []
+        prefix_ids: frozenset[str] = frozenset()
+        revisit_ids: dict[str, None] = {}
+
+        def bounded_batch() -> MailboxChanges:
+            if not ids:
+                # The cursor counts returned ids, so it cannot record this progress.
+                raise StaleHistoryCursor(
+                    "Saved Gmail history continuation has too many later changes"
+                )
+            prefix = ordered_unique_ids[: skip_unique_ids + len(ids)]
+            return MailboxChanges(
+                tuple(ids),
+                _history_continuation_cursor(request_start_history_id, prefix),
+                hints.snapshot(drained=False),
+                drained=False,
+                revisit_ids=tuple(revisit_ids),
+            )
+
         page_token: str | None = None
         newest = request_start_history_id
         prefix_verified = skip_unique_ids == 0
@@ -1218,6 +1271,14 @@ class GmailGateway:
                             )
                             hints.add(message_id, added, message)
                             if message_id in seen_ids:
+                                if (
+                                    message_id in prefix_ids
+                                    and message_id not in revisit_ids
+                                    and _event_could_admit(added)
+                                ):
+                                    if len(ids) + len(revisit_ids) == MAX_INCREMENTAL_MESSAGE_IDS:
+                                        return bounded_batch()
+                                    revisit_ids[message_id] = None
                                 continue
                             seen_ids.add(message_id)
                             ordered_unique_ids.append(message_id)
@@ -1233,17 +1294,12 @@ class GmailGateway:
                                         "Saved Gmail history continuation prefix changed"
                                     )
                                 prefix_verified = True
+                                prefix_ids = frozenset(ordered_unique_ids)
                                 continue
                             if unique_ids_seen < skip_unique_ids:
                                 continue
-                            if len(ids) == MAX_INCREMENTAL_MESSAGE_IDS:
-                                prefix = ordered_unique_ids[: skip_unique_ids + len(ids)]
-                                return (
-                                    ids,
-                                    _history_continuation_cursor(request_start_history_id, prefix),
-                                    hints.snapshot(drained=False),
-                                    False,
-                                )
+                            if len(ids) + len(revisit_ids) == MAX_INCREMENTAL_MESSAGE_IDS:
+                                return bounded_batch()
                             ids.append(message_id)
                 page_token = response.get("nextPageToken")
                 if page_token is not None:
@@ -1266,11 +1322,12 @@ class GmailGateway:
         # Every id whose record this call saw keeps its observation, the replayed
         # prefix included: a later event for an id returned in an earlier batch
         # arrives here only, so it travels as an observation outside the batch.
-        return ids, newest, hints.snapshot(drained=True), True
+        return MailboxChanges(
+            tuple(ids), newest, hints.snapshot(drained=True), revisit_ids=tuple(revisit_ids)
+        )
 
     def changes_since(self, cursor: str) -> MailboxChanges:
-        message_ids, newest, locations, drained = self._history_changes(cursor)
-        return MailboxChanges(tuple(message_ids), newest, locations, drained=drained)
+        return self._history_changes(cursor)
 
     def metadata(
         self,

@@ -10250,7 +10250,10 @@ class Store:
         provider: str = DEFAULT_MAIL_PROVIDER,
         account_id: str = DEFAULT_MAIL_ACCOUNT_ID,
         mailbox_identity_key: str | None = None,
+        drained: bool = True,
     ) -> None:
+        """Save a position. Recovery starts from last_success_at, so a batch that left
+        changes unread keeps the earlier time."""
         stamp = (at or datetime.now(UTC)).isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -10267,8 +10270,9 @@ class Store:
                     provider, account_id, cursor, last_success_at
                 ) VALUES(?, ?, ?, ?)
                 ON CONFLICT(provider, account_id) DO UPDATE SET cursor=excluded.cursor,
-                last_success_at=excluded.last_success_at""",
-                (provider, account_id, cursor, stamp),
+                last_success_at=CASE WHEN ? THEN excluded.last_success_at
+                    ELSE last_success_at END""",
+                (provider, account_id, cursor, stamp, drained),
             )
 
     def has_message(self, message_id: str) -> bool:
@@ -10848,7 +10852,9 @@ class Store:
         mailbox_identity_key: str,
         folder: str,
         at: datetime | None = None,
+        drained: bool = True,
     ) -> None:
+        """Save a folder's position; an undrained batch keeps the earlier time (set_state)."""
         stamp = (at or datetime.now(UTC)).isoformat()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -10865,8 +10871,9 @@ class Store:
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(provider, account_id, mailbox_identity_key, folder)
                 DO UPDATE SET cursor = excluded.cursor,
-                    last_success_at = excluded.last_success_at""",
-                (provider, account_id, mailbox_identity_key, folder, cursor, stamp),
+                    last_success_at = CASE WHEN ? THEN excluded.last_success_at
+                        ELSE last_success_at END""",
+                (provider, account_id, mailbox_identity_key, folder, cursor, stamp, drained),
             )
 
     def sent_scope(self, provider: str, account_id: str) -> str:
